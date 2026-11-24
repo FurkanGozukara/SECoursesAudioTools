@@ -28,6 +28,15 @@ const PROFILES = {
         button: "+ Add identity photo",
         keep: ["match_batch_init_media"],
     },
+    // Viggle Remake: SEViggleRemakePlan (@video1 = the clip to remake, @image1..@image4 = the new characters)
+    viggle_remake: {
+        hint: "Add your video (@video1; trim it with ✂ Load + trim) and photos of the new characters (@image1 to @image4). Then write who becomes whom, e.g. 'Elon Musk (@image1) replaces the man in the dark blazer'. For a video edit, write the change.",
+        empty: "Your video (@video1) + photos of the new characters (@image1, @image2...). Drop, paste or ➕ Add.",
+        counter: (images, videos) => `${videos} video${videos === 1 ? "" : "s"} (the first is remade), ${images} photo${images === 1 ? "" : "s"}`,
+        button: "➕ Add video + photos",
+        accept: "image/*,video/*",
+        trim: true,
+    },
 };
 
 function configureGallery(node) {
@@ -40,11 +49,11 @@ function configureGallery(node) {
         ui.render = () => {
             render();
             const count = ui.state.images.length;
-            ui.counter.textContent = profile.counter ? profile.counter(count) : `${count} image${count === 1 ? "" : "s"} to edit (up to 4 recommended)`;
+            ui.counter.textContent = profile.counter ? profile.counter(count, ui.state.videos?.length ?? 0) : `${count} image${count === 1 ? "" : "s"} to edit (up to 4 recommended)`;
             ui.soundtrackHint.style.setProperty("display", "none", "important");
         };
     }
-    ui.fileInput.accept = "image/*";
+    ui.fileInput.accept = profile.accept ?? "image/*";
     ui.addButton.textContent = profile.button ?? "+ Add images to edit";
     ui.addButton.title = profile.hint;
     ui.root.classList.add("secourses-flux3-gallery");
@@ -53,7 +62,7 @@ function configureGallery(node) {
     ui.root.style.overflowY = "auto";
     ui.empty.textContent = profile.empty;
     ui.promptWidget.serializeValue = () => ui.promptWidget.value;
-    ui.trimToggle.style.display = "none";
+    if (!profile.trim) ui.trimToggle.style.display = "none";
     ui.continuationRow.style.display = "none";
     ui.mergeToggle.style.setProperty("display", "none", "important");
     for (const widget of node.widgets ?? []) {

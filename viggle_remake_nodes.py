@@ -1198,6 +1198,8 @@ def register_routes():
         from server import PromptServer
     except ImportError:
         return
+    if getattr(PromptServer, "instance", None) is None:  # imported without a running server (tests, scripts)
+        return
     # SwarmUI's backend loads this pack twice (ComfyUI's custom_nodes and SwarmUI's DLNodes); aiohttp refuses a second
     # POST route on the same path and the whole server then fails to start
     if any(getattr(r, "path", None) == "/secourses/viggle_remake/find_people" for r in PromptServer.instance.routes):

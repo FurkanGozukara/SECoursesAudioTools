@@ -32,9 +32,18 @@ is measured right then (other programs included) and Tela gets it minus ComfyUI'
 GPU that drives a display, 0.5 GB otherwise) and a 0.5 GB margin. Tela keeps as many DiT blocks resident as fit and streams the
 rest from RAM; when one pass would not fit it renders the clip in temporal windows by itself. **tela auto** leaves the plan to
 Tela; a size (6 to 48 GB) caps it for a GPU you share. Measured on an RTX A6000 with budgets standing in for smaller cards
-(5.2 s lip-sync part at 832 x 1248, INT8 + v1.3 LoRA, Spark): 8 GB budget 7.5 GB peak, 2 windows, 110 s; 12 GB budget 11.9 GB
-peak, 104 s; the full card about 90 s. Lower RAM: the text encoder and the streamed DiT blocks live in RAM (memory-mapped when
-RAM is short, which is slower).
+(5.2 s lip-sync part at 832 x 1248, INT8 + v1.3 LoRA, Spark, one render each):
+
+| Budget | Peak VRAM | DiT blocks on the GPU | Render |
+|---|---|---|---|
+| 8 GB | 7.5 GB | 11 of 50, 2 windows | 110 s |
+| 12 GB | 11.9 GB | 22 of 50 | 104 s |
+| 16 GB | 16.0 GB | 33 of 50 | 105 s |
+| 24 GB | 24.1 GB | all 50 | 82 s |
+| whole 48 GB card | 24.1 GB | all 50 | 83 s |
+
+Lower RAM: the text encoder and the streamed DiT blocks live in RAM (memory-mapped when RAM is short, which is slower); Tela
+0.4.1 fixed two crashes of 32 GB RAM PCs with 12-16 GB GPUs.
 
 When ComfyUI later needs VRAM that does not fit beside a warm Tela server (the same preset with the switch off, another
 workflow), the server is stopped first.

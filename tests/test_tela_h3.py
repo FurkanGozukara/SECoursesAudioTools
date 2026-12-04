@@ -320,7 +320,7 @@ class NodeRender(unittest.TestCase):
         node = tn.SECoursesTelaH3()
         node.render("x", 64, 64, 5, 1, False, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, "euler", "", "6/3", 1.0, "generate")
         big = types.SimpleNamespace(model_size=lambda: 64 * 1024 ** 3)
-        with mock.patch.object(mm, "get_free_memory", return_value=8 * 1024 ** 3):
+        with mock.patch.object(torch.cuda, "mem_get_info", return_value=(8 * 1024 ** 3, 32 * 1024 ** 3)):
             original = mm.load_models_gpu.__closure__  # the hook wraps ComfyUI's loader; call it with nothing to load
             with mock.patch.object(mm, "soft_empty_cache"):
                 try:

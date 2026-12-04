@@ -637,9 +637,11 @@ def _install_load_hook():
     def load_models_gpu(models, memory_required=0, *args, **kwargs):
         if rt.SERVER.alive() and not _TELA_UNLOAD_GUARD[0]:
             try:
+                import torch
                 device = mm.get_torch_device()
                 need = int(memory_required or 0) + sum(int(m.model_size()) for m in models if hasattr(m, "model_size"))
-                free = mm.get_free_memory(device)
+                # the driver's free VRAM: ComfyUI's own estimate does not see the Tela process's memory
+                free = torch.cuda.mem_get_info(device)[0]
                 if free < need + 2 * 1024 ** 3:
                     rt.log(f"ComfyUI needs {need / 1024 ** 3:.1f} GB with {free / 1024 ** 3:.1f} GB free: stopping the warm Tela server")
                     rt.SERVER.stop()

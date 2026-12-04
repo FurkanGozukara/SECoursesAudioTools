@@ -20,6 +20,9 @@ import numpy as np
 from . import tela_runtime as rt
 
 FPS = 24
+# Tela's MP4 is an intermediate: the presets slice it and save it again, so it is encoded near-lossless (Tela's own
+# default is CRF 16), like the guide videos this node hands to Tela
+TELA_MP4_CRF = 10
 TURBO_4STEP_KNOTS = "1.0,0.947368,0.857143,0.666667,0.0"   # simple scheduler, 4 steps, shift 6 (lip-sync turbo presets)
 REF2VA_4STEP_KNOTS = "1,0.972973,0.923077,0.8,0.0"         # simple scheduler, 4 steps, shift 12 (Ref2VA turbo)
 DEFAULT_CHECKPOINT = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
@@ -516,6 +519,8 @@ class SECoursesTelaH3:
                 "out": rt.relative(out)}
         if not image_checkpoint:
             body["sampler"] = sampler
+        if not image_mode:
+            body["crf"] = TELA_MP4_CRF
         if negative_prompt and str(negative_prompt).strip():
             body["prompt_neg"] = str(negative_prompt)
         first_image, last_image = plan.get("first_frame"), plan.get("last_frame")

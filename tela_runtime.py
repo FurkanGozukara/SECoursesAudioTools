@@ -22,11 +22,13 @@ import urllib.request
 import zipfile
 
 # 0.4.1 fixed host-RAM crashes on 32 GB PCs with 12-16 GB GPUs (streamed blocks); 0.4.2 loads models faster with far less
-# host RAM (direct I/O, no huge pages, VAE prefetch during the DiT) and needs no new flags.
-TELA_VERSION = "0.4.2"
+# host RAM (direct I/O, no huge pages, VAE prefetch during the DiT). 0.4.7: no Video VAE tile seams, Windows host-memory
+# fixes, the FP16 Video VAE file optional (the INT8 ConvRot file carries the full encoder), MP4 CRF per request, faster
+# Linux loading.
+TELA_VERSION = "0.4.7"
 RELEASES = {
-    "linux": ("tela-linux-x86_64.tar.gz", 596463513, "e598cec24950085c948d28a2614a621383cce5088c64cc2d23c95cab002ee591"),
-    "win32": ("tela-windows-x86_64.zip", 611012519, "5d60115c916cd2f59e121f8adff126ffb8239261706a8a1c07a94dee7095bf6c"),
+    "linux": ("tela-linux-x86_64.tar.gz", 596474275, "10ff6646cd472b63e59d837997a13726c9a10ef3c4938b52c673610c406c14ff"),
+    "win32": ("tela-windows-x86_64.zip", 611046645, "7989ede2e0ca22be987e940b075c1f28de559091567dbba9114589cba02eeb07"),
 }
 RELEASE_URL = "https://github.com/sfumato-ai/tela/releases/download/v{version}/{name}"
 
@@ -34,12 +36,12 @@ RELEASE_URL = "https://github.com/sfumato-ai/tela/releases/download/v{version}/{
 # and the LoRAs are passed by absolute path.
 TEXT_ENCODER = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
-VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"            # the encoder (first frame, references, guide video)
-VIDEO_VAE_INT8 = "minimax_h3_video_vae_int8_convrot.safetensors"  # optional: Tela's INT8 decoder file
+VIDEO_VAE_INT8 = "minimax_h3_video_vae_int8_convrot.safetensors"  # INT8 decoder plus the full encoder (Tela 0.4.6+)
+VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"            # optional: Tela encodes with it when present
 IMAGE_VAES = ("ostris_h3_image_vae_fp16.safetensors", "minimax_h3_image_vae_fp16.safetensors")
 DOWNLOADS = {
     TEXT_ENCODER: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
-    VIDEO_VAE: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors",
+    VIDEO_VAE_INT8: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors",
     AUDIO_VAE: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
 }
 
@@ -254,8 +256,8 @@ def model_view(image_mode=False, extra=None):
     """The folder passed as Tela's --models: vae/, text_encoders/, and the DiT and LoRAs of this run (`extra`,
     {category: {file name: absolute path}}) as links to the ComfyUI model files. Tela gets bare file names: its
     `file:strength` syntax cannot carry a Windows drive colon."""
-    needed = {"text_encoders": [TEXT_ENCODER], "vae": [AUDIO_VAE, VIDEO_VAE]}
-    optional = {"vae": [VIDEO_VAE_INT8] + list(IMAGE_VAES)}
+    needed = {"text_encoders": [TEXT_ENCODER], "vae": [AUDIO_VAE]}
+    optional = {"vae": [VIDEO_VAE_INT8, VIDEO_VAE] + list(IMAGE_VAES)}
     found, missing = {"text_encoders": {}, "vae": {}}, []
     for category, files in (extra or {}).items():
         found.setdefault(category, {}).update(files)
@@ -271,6 +273,9 @@ def model_view(image_mode=False, extra=None):
             path = find_model(category, name)
             if path is not None:
                 found[category][name] = path
+    if not any(n in found["vae"] for n in (VIDEO_VAE_INT8, VIDEO_VAE)):
+        # either Video VAE file serves Tela: the INT8 ConvRot file (the presets' own) or the FP16 one
+        missing.append(("vae", VIDEO_VAE_INT8))
     if image_mode and not any(n in found["vae"] for n in IMAGE_VAES):
         missing.append(("vae", IMAGE_VAES[1]))
     if missing:

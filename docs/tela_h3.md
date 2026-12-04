@@ -17,14 +17,15 @@ load the FastH3 Omni checkpoint: its `final_layer.audio_out` head is 1024 wide w
 
 ## What it needs
 
-- Tela itself: on first use the node downloads the pinned release (v0.4.2, about 600 MB, checksum-verified) into
-  `ComfyUI/models/tela/v0.4.2`. Linux and Windows, NVIDIA RTX 30xx/40xx/50xx and RTX A-series/PRO (sm_86, sm_89, sm_120), driver
+- Tela itself: on first use the node downloads the pinned release (v0.4.7, about 600 MB, checksum-verified) into
+  `ComfyUI/models/tela/v0.4.7`; older version folders can be deleted. Linux and Windows, NVIDIA RTX 30xx/40xx/50xx and RTX A-series/PRO (sm_86, sm_89, sm_120), driver
   with CUDA 12.8+, `ffmpeg` on PATH (the requirements installer provides it). `SECOURSES_TELA_BIN` points to another Tela binary,
   `SECOURSES_TELA_HOME` moves the folder.
-- The preset's own checkpoint and LoRAs (read from the ComfyUI folders, also SwarmUI's through extra_model_paths), plus two files
-  Tela reads that the ComfyUI branch does not use: `text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors` and
-  `vae/minimax_h3_video_vae_fp16.safetensors` (both in the SwarmUI model downloader's MiniMax H3 bundle; a missing file is named
-  with its download link).
+- The preset's own checkpoint and LoRAs and its Video VAE `vae/minimax_h3_video_vae_int8_convrot.safetensors` (read from the
+  ComfyUI folders, also SwarmUI's through extra_model_paths), plus one file Tela reads that the ComfyUI branch does not use:
+  `text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (in the SwarmUI model downloader's MiniMax H3 bundle; a
+  missing file is named with its download link). Since Tela 0.4.6 the INT8 ConvRot Video VAE file carries the full encoder, so
+  the 5.2 GB `minimax_h3_video_vae_fp16.safetensors` is optional; when it is present Tela encodes with it.
 
 Tela reads its models from one folder, so the node links the files it needs into `models/tela/models` (symbolic links, else hard
 links, else on Windows a folder junction to the one folder that holds them). Inputs and outputs live in `models/tela/io`
@@ -48,7 +49,8 @@ Tela; a size (6 to 48 GB) caps it for a GPU you share. Measured on an RTX A6000 
 | whole 48 GB card | 24.1 GB | all 50 | 83 s |
 
 Lower RAM: the text encoder and the streamed DiT blocks live in RAM (memory-mapped when RAM is short, which is slower); Tela
-0.4.1 fixed two crashes of 32 GB RAM PCs with 12-16 GB GPUs; 0.4.2 loads the models faster with much less host RAM.
+0.4.1 fixed two crashes of 32 GB RAM PCs with 12-16 GB GPUs; 0.4.2 loads the models faster with much less host RAM; 0.4.3
+fixed Windows host-memory handling and 0.4.7 loads faster on Linux.
 
 When ComfyUI later needs VRAM that does not fit beside a warm Tela server (the same preset with the switch off, another
 workflow), the server is stopped first.
@@ -62,7 +64,8 @@ workflow), the server is stopped first.
 - Inputs: prompt (the final prompt the ComfyUI branch encodes), width, height, frames (0: from the audio length on the 17k+5
   grid), seed or a `RandomNoise` node, first and last frame, audio (forced: the locked soundtrack drives the lips; generate; none),
   reference gallery entries, reference images, a guide video, a LORA_STACK and extra LoRA lines (`file:strength[:fold|branch|ref]`).
-- Output: VIDEO (Tela's MP4; the preset's slice and save nodes follow), the first frame (or every frame with `decode_frames`),
+- Output: VIDEO (Tela's MP4 at CRF 10, near-lossless, since the preset's slice and save nodes encode it again; Tela 0.4.5
+  removed the Video VAE's tile seams), the first frame (or every frame with `decode_frames`),
   AUDIO and a report line.
 
 Tests: `python -m unittest custom_nodes.SECoursesAudioTools.tests.test_tela_h3` from the ComfyUI folder (no GPU; a stand-in

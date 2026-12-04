@@ -156,9 +156,26 @@ class ModelLinks(unittest.TestCase):
             with self.assertRaises(FileNotFoundError) as caught:
                 rt.model_view()
         text = str(caught.exception)
-        for name in (rt.TEXT_ENCODER, rt.VIDEO_VAE, rt.AUDIO_VAE):
+        for name in (rt.TEXT_ENCODER, rt.VIDEO_VAE_INT8, rt.AUDIO_VAE):
             self.assertIn(name, text)
+        self.assertNotIn(rt.VIDEO_VAE, text)  # the FP16 Video VAE is optional since Tela 0.4.6
         self.assertIn("huggingface.co/Comfy-Org/MiniMax-H3", text)
+
+    def test_either_video_vae_file_is_enough(self):
+        store = {}
+        for name in (rt.TEXT_ENCODER, rt.AUDIO_VAE, rt.VIDEO_VAE_INT8, rt.VIDEO_VAE):
+            store[name] = os.path.join(self.src, name)
+            open(store[name], "wb").write(name.encode())
+        with mock.patch.dict(os.environ, {"SECOURSES_TELA_HOME": os.path.join(self.root, "home")}):
+            for absent in (rt.VIDEO_VAE, rt.VIDEO_VAE_INT8):
+                with mock.patch.object(rt, "find_model", side_effect=lambda c, n: None if n == absent else store.get(n)):
+                    view = rt.model_view()
+                present = rt.VIDEO_VAE_INT8 if absent == rt.VIDEO_VAE else rt.VIDEO_VAE
+                self.assertTrue(os.path.isfile(os.path.join(view, "vae", present)))
+            both = (rt.VIDEO_VAE, rt.VIDEO_VAE_INT8)
+            with mock.patch.object(rt, "find_model", side_effect=lambda c, n: None if n in both else store.get(n)):
+                with self.assertRaisesRegex(FileNotFoundError, rt.VIDEO_VAE_INT8):
+                    rt.model_view()
 
 
 class ServerLifecycle(unittest.TestCase):
@@ -316,6 +333,7 @@ class NodeRender(unittest.TestCase):
         self.assertEqual(body["seed"], 20261001)        # the preset's RandomNoise seed drives Tela too
         self.assertEqual(body["audio"], "forced")
         self.assertEqual(body["size"], "96x128")
+        self.assertEqual(body["crf"], tn.TELA_MP4_CRF)  # near-lossless intermediate MP4 (Tela 0.4.5+)
         # every path is relative to the server's working folder, without a drive letter
         for path in [body["first_frame"], body["out"], *body["refs"]]:
             self.assertNotIn(":", path)

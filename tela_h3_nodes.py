@@ -165,13 +165,19 @@ def encode_video(frames_tensor, fps, path, audio_source=None, audio_start=0.0, a
     cmd += ["-map", "0:v"] + (["-map", "1:a?", "-c:a", "aac", "-b:a", "256k"] if audio_source else [])
     if audio_source and audio_seconds_:
         cmd += ["-t", f"{audio_seconds_:.3f}"]
-    cmd += ["-c:v", "libx264", "-crf", "10", "-preset", "fast", "-pix_fmt", "yuv420p", path]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    for i in range(t):
-        proc.stdin.write(np.clip(frames_tensor[i].detach().float().cpu().numpy() * 255 + 0.5, 0, 255).astype(np.uint8)[..., :3].tobytes())
-    proc.stdin.close()
+    # yuv420p needs even sides: an odd guide (Genjutsu sizes it by pixel area) gets one edge pixel repeated
+    cmd += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=black,format=yuv420p",
+            "-c:v", "libx264", "-crf", "10", "-preset", "fast", "-pix_fmt", "yuv420p", path]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        for i in range(t):
+            proc.stdin.write(np.clip(frames_tensor[i].detach().float().cpu().numpy() * 255 + 0.5, 0, 255).astype(np.uint8)[..., :3].tobytes())
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    err = proc.stderr.read().decode(errors="replace")
     if proc.wait() != 0:
-        raise RuntimeError(f"ffmpeg could not write the reference video {path}")
+        raise RuntimeError(f"ffmpeg could not write the reference video {path}: {err[-800:]}")
     return path
 
 

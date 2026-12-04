@@ -40,6 +40,14 @@ class GridAndAudio(unittest.TestCase):
         self.assertAlmostEqual(tn.audio_seconds(audio), 0.1)
 
 
+class GuideEncode(unittest.TestCase):
+    def test_odd_sized_guide_frames_encode(self):
+        # Genjutsu sizes its guide by pixel area, so a side can be odd; yuv420p H.264 needs even sides
+        with tempfile.TemporaryDirectory() as d:
+            path = tn.encode_video(torch.rand(6, 45, 31, 3), 24, os.path.join(d, "guide.mp4"))
+            self.assertGreater(os.path.getsize(path), 0)
+
+
 class LoraArgs(unittest.TestCase):
     def test_speed_lora_stack_and_extra_lines(self):
         files = {}

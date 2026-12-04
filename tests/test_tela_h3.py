@@ -337,6 +337,27 @@ class NodeRender(unittest.TestCase):
         self.assertEqual(images.shape[0], 1)
         self.assertIn("Spark", report)
 
+    def test_keyframes_are_fitted_to_the_canvas_like_the_native_nodes(self):
+        from PIL import Image
+        # a portrait frame on a square canvas: a band at the top marks what a cover-crop cuts off
+        frame = torch.zeros(1, 192, 96, 3)
+        frame[:, :24] = 1.0
+        for fit, top_white in (("comfyui", (True, False)), ("swarmui", (True, True))):
+            node = tn.SECoursesTelaH3()
+            node.render("A man walks.", 96, 96, 22, 5, True, tn.DEFAULT_CHECKPOINT, tn.DEFAULT_SPEED_LORA, 1.0, "euler",
+                        tn.TURBO_4STEP_KNOTS, "6/3", 1.0, "generate", first_frame=frame, last_frame=frame.clone(),
+                        keyframe_fit=fit)
+            body = self.requests("/render")[-1]
+            for key, white in zip(("first_frame", "last_frame"), top_white):
+                png = Image.open(os.path.join(rt.io_dir(), body[key]))
+                self.assertEqual(png.size, (96, 96), f"{fit} {key}")
+                # stretched: the band stays at the top; cover-cropped (last frame, comfyui): the band is cut off
+                self.assertEqual(png.getpixel((48, 2))[0] > 200, white, f"{fit} {key}")
+        node.render("A man walks.", 96, 96, 22, 5, True, tn.DEFAULT_CHECKPOINT, tn.DEFAULT_SPEED_LORA, 1.0, "euler",
+                    tn.TURBO_4STEP_KNOTS, "6/3", 1.0, "generate", first_frame=frame, keyframe_fit="tela")
+        body = self.requests("/render")[-1]
+        self.assertEqual(Image.open(os.path.join(rt.io_dir(), body["first_frame"])).size, (96, 192))
+
     def test_references_keep_their_order_and_switch_to_ref2va(self):
         node = tn.SECoursesTelaH3()
         ref = tn.SECoursesTelaH3Reference()

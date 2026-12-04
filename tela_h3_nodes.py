@@ -98,6 +98,19 @@ def write_png(image, path, index=0):
     return path
 
 
+KEYFRAME_FITS = ["comfyui", "swarmui", "tela"]
+
+
+def fit_keyframe(image, width, height, crop):
+    """A first or last frame fitted to the canvas like the native nodes do it: ComfyUI's MiniMaxH3ImageToVideo stretches the
+    first frame ("disabled") and cover-crops the last ("center"); SwarmUI's keyframes node stretches both. Lanczos, as theirs."""
+    import comfy.utils
+    if image is None or (image.shape[2] == width and image.shape[1] == height):
+        return image
+    samples = image[:1, ..., :3].movedim(-1, 1)
+    return comfy.utils.common_upscale(samples, width, height, "lanczos", crop).movedim(1, -1)
+
+
 def video_path(video, folder):
     """A file path for a VIDEO input: its own file when it has one, else a saved copy."""
     try:
@@ -403,6 +416,10 @@ class SECoursesTelaH3:
                 "button also stops it). free VRAM: releases most of it. stop server: frees everything.")}),
             "extra_server_args": ("STRING", {"default": "", "tooltip": "Advanced: more `tela serve` flags, separated by spaces."}),
             "decode_frames": ("BOOLEAN", {"default": False, "tooltip": "Also return every frame as IMAGE (needs RAM); off returns the first frame."}),
+            "keyframe_fit": (KEYFRAME_FITS, {"default": "comfyui", "tooltip": (
+                "A first or last frame whose size differs from width x height, fitted before Tela sees it. comfyui: as the "
+                "presets' ComfyUI branch (MiniMaxH3ImageToVideo: first frame stretched, last frame cover-cropped). swarmui: as "
+                "SwarmUI's keyframes node (both stretched). tela: passed as is (Tela fits it itself).")}),
         }}
 
     RETURN_TYPES = ("VIDEO", "IMAGE", "AUDIO", "STRING")
@@ -419,7 +436,7 @@ class SECoursesTelaH3:
                lora_mode="auto", extra_loras="",
                quant="auto", image_size_mode="Auto", image_vae="official", init_video=None, genjutsu_method="",
                genjutsu_background="", window_frames=0, window_overlap=39, window_blend="auto", vram_budget=VRAM_CHOICES[0],
-               after_render="keep warm", extra_server_args="", decode_frames=False):  # noqa: C901
+               after_render="keep warm", extra_server_args="", decode_frames=False, keyframe_fit="comfyui"):  # noqa: C901
         import comfy.model_management as mm
 
         # inputs and the output live under the server's working folder and reach Tela as relative paths
@@ -501,10 +518,14 @@ class SECoursesTelaH3:
             body["sampler"] = sampler
         if negative_prompt and str(negative_prompt).strip():
             body["prompt_neg"] = str(negative_prompt)
-        if plan.get("first_frame") is not None:
-            body["first_frame"] = rt.relative(write_png(plan["first_frame"], os.path.join(work, "first_frame.png")))
-        if plan.get("last_frame") is not None:
-            body["last_frame"] = rt.relative(write_png(plan["last_frame"], os.path.join(work, "last_frame.png")))
+        first_image, last_image = plan.get("first_frame"), plan.get("last_frame")
+        if not image_mode and keyframe_fit != "tela":
+            first_image = fit_keyframe(first_image, width, height, "disabled")
+            last_image = fit_keyframe(last_image, width, height, "center" if keyframe_fit == "comfyui" else "disabled")
+        if first_image is not None:
+            body["first_frame"] = rt.relative(write_png(first_image, os.path.join(work, "first_frame.png")))
+        if last_image is not None:
+            body["last_frame"] = rt.relative(write_png(last_image, os.path.join(work, "last_frame.png")))
         refs = list(plan["refs"])
         if not image_mode:
             if audio is not None and seconds > 0 and audio_mode != "none":

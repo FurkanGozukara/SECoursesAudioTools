@@ -248,6 +248,14 @@ class GalleryPlan(unittest.TestCase):
         self.assertTrue(plan["prompt"].startswith(self.g.FIRST_FRAME_ALIGNMENT_LINE))
         self.assertIs(plan["first_frame"], frame)
 
+    def test_raw_route_keeps_the_start_image_as_first_frame(self):
+        pack = {"version": 2, "prompt": "The man waves.", "images": [], "videos": [], "audios": [], "refmods": []}
+        frame = torch.rand(1, 64, 48, 3)
+        plan = tn.pack_plan(pack, 640, 640, 56, "match", "", frame, None, self.root, raw_without_refs=True)
+        self.assertEqual(plan["route"], "fl2va")
+        self.assertEqual(plan["prompt"], "The man waves.")        # as typed: the normal route adds no alignment line
+        self.assertIs(plan["first_frame"], frame)
+
     def test_prompt_override_and_existing_alignment_line_are_kept(self):
         line = self.g.FIRST_FRAME_ALIGNMENT_LINE + "\n\nintegrated_multimodal_description: A man speaks."
         pack = {"version": 2, "prompt": "gallery text", "images": [], "videos": [], "audios": [], "refmods": []}
@@ -337,6 +345,22 @@ class NodeRender(unittest.TestCase):
         self.assertEqual(argv[argv.index("--checkpoint") + 1], tn.DEFAULT_REF2VA_CHECKPOINT)
         self.assertEqual(argv[argv.index("--shift") + 1], "12/3")
         self.assertIn("ref2v.safetensors:1", argv)
+
+    def test_guide_video_with_locked_audio_carries_that_audio_as_its_soundtrack(self):
+        import subprocess as sp
+        clip = os.path.join(self.tmp.name, "guide.mp4")
+        sp.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x64:r=24", "-f", "lavfi", "-i",
+                "sine=frequency=220:sample_rate=48000", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", clip],
+               check=True)
+        node = tn.SECoursesTelaH3()
+        refs = [{"kind": "image", "value": torch.rand(1, 32, 32, 3), "size": ""}, {"kind": "path", "value": clip, "size": ""}]
+        node.render("<Picture 1> swaps into <Video 1>.", 64, 64, 22, 1, True, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, "euler", "",
+                    "6/3", 1.0, "forced", audio={"waveform": torch.zeros(1, 2, 48000), "sample_rate": 48000}, tela_refs=refs,
+                    guide_video=None)
+        body = self.requests("/render")[0]
+        self.assertEqual(body["audio"], "forced")
+        self.assertEqual(len(body["refs"]), 2)                     # no extra audio file beside the guide
+        self.assertTrue(body["refs"][1].endswith("guide_with_audio.mp4"))
 
     def test_comfy_loading_what_does_not_fit_stops_the_warm_server(self):
         import comfy.model_management as mm

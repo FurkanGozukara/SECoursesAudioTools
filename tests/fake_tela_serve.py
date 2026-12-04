@@ -43,6 +43,8 @@ class Handler(BaseHTTPRequestHandler):
         note(self.path, body)
         if self.path == "/free":
             return self.reply({"ok": True})
+        if body.get("audio") not in (None, "forced", "generate", "none"):  # as tela serve: no audio file in the body
+            return self.reply({"ok": False, "error": f"'audio' must be forced, generate, or none, got '{body['audio']}'"}, 400)
         out = body["out"]
         w, h = map(int, body["size"].split("x"))
         frames = int(body["frames"])

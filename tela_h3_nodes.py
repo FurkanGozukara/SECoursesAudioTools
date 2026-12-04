@@ -185,6 +185,23 @@ def trim_video(source, path, start, frames, size, fps=24):
     return path
 
 
+def split_ref(ref):
+    """(file path, ':size' or '') of a ref written as `path` or `path:WxH|Xmp` (a Windows drive colon stays in the path)."""
+    if not os.path.isfile(ref) and ":" in ref:
+        head, _, tail = ref.rpartition(":")
+        if os.path.isfile(head):
+            return head, ":" + tail
+    return ref, ""
+
+
+def mux_audio(video, wav, path):
+    """`video` with `wav` as its only soundtrack, padded or cut to the video's length (the picture is copied)."""
+    cmd = [ffmpeg(), "-v", "error", "-y", "-i", video, "-i", wav, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+           "-af", "apad", "-shortest", "-c:a", "aac", "-b:a", "256k", path]
+    subprocess.run(cmd, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return path
+
+
 def core_ref_size(size, width, height, ref_image_size):
     """The size ComfyUI's MiniMaxH3ReferenceToVideo resizes a prepared reference image to (comfy_extras/nodes_minimax_h3)."""
     w, h = size
@@ -233,8 +250,9 @@ def pack_plan(pack, width, height, length, ref_image_size, prompt_override, cont
         raise ValueError("The last frame works with text or a first frame (FL2VA), not with image, video or audio references.")
     plan = {"route": "fl2va", "refs": [], "first_frame": None, "last_frame": last_frame, "guide_video": False}
     if not has_refs and raw_without_refs and not pack.get("batch") and not init_video:
-        # the presets' normal route (no references, no folder batch, no init video) sends the prompt as typed
-        plan.update(prompt=prompt)
+        # the presets' normal route (no references, no folder batch, no init video) sends the prompt as typed, with the
+        # start image as the first frame (MiniMaxH3ImageToVideo's first_frame) and the end image as the last
+        plan.update(prompt=prompt, first_frame=continuation)
         return plan
     if not has_refs:
         prompt = g.translate_reference_tokens(prompt, 0, 0, 0, 0)
@@ -435,7 +453,8 @@ class SECoursesTelaH3:
                                                                  else continuation_frame.get("image"))
             visual = [r for r in refs if not _is_audio(r)]
             plan = {"route": "ref2va" if visual and first is None else "fl2va", "prompt": prompt, "refs": refs,
-                    "first_frame": first, "last_frame": last_frame, "guide_video": guide_video is not None}
+                    "first_frame": first, "last_frame": last_frame,
+                    "guide_video": any(split_ref(r)[0].lower().endswith((".mp4", ".mov", ".mkv", ".webm")) for r in refs)}
         ref2va = plan["route"] == "ref2va"
         dit_name = ref2va_checkpoint if ref2va else checkpoint
         dit = rt.find_model("diffusion_models", dit_name)
@@ -484,12 +503,17 @@ class SECoursesTelaH3:
         if not image_mode:
             if audio is not None and seconds > 0 and audio_mode != "none":
                 wav = write_wav(audio, os.path.join(work, "audio.wav"))
-                if plan.get("guide_video") and audio_mode == "forced":
-                    # a guide video's own soundtrack would be the forced one: name the input audio explicitly
-                    body["audio"] = rt.relative(wav)
+                split = [split_ref(r) for r in refs]
+                video_refs = [i for i, (path, _) in enumerate(split) if path.lower().endswith((".mp4", ".mov", ".mkv", ".webm"))]
+                if plan.get("guide_video") and audio_mode == "forced" and video_refs:
+                    # with a guide video Tela forces the guide's own soundtrack (its server takes no audio file), so the
+                    # input audio becomes that soundtrack
+                    i = video_refs[0]
+                    path, size = split[i]
+                    refs[i] = mux_audio(path, wav, os.path.join(work, "guide_with_audio.mp4")) + size
                 else:
                     refs.append(wav)
-                    body["audio"] = audio_mode
+                body["audio"] = audio_mode
             else:
                 # without input audio Tela generates it; a guide video's soundtrack stays a reference only
                 body["audio"] = "none" if audio_mode == "none" else "generate"
@@ -523,11 +547,7 @@ class SECoursesTelaH3:
     @staticmethod
     def _ref(ref, work):
         """A ref (`path` or `path:size`) as Tela's relative form, the file placed under the work folder."""
-        path, size = ref, ""
-        if not os.path.isfile(ref) and ":" in ref:
-            head, _, tail = ref.rpartition(":")
-            if os.path.isfile(head):
-                path, size = head, ":" + tail
+        path, size = split_ref(ref)
         return rt.relative(rt.place(path, work)) + size
 
     @staticmethod

@@ -153,7 +153,7 @@ def binary():
     with _LOCK:
         if os.path.isfile(exe):
             return exe
-        archive = os.path.join(home(), "downloads", name)
+        archive = os.path.join(home(), "downloads", f"v{TELA_VERSION}", name)
         if not os.path.isfile(archive) or os.path.getsize(archive) != size:
             log(f"installing Tela {TELA_VERSION} ({size / 1e6:.0f} MB, once)")
             _download(RELEASE_URL.format(version=TELA_VERSION, name=name), archive, size, digest)

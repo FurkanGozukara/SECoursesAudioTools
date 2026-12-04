@@ -21,10 +21,12 @@ import urllib.error
 import urllib.request
 import zipfile
 
-TELA_VERSION = "0.4.1"  # fixes host-RAM crashes on 32 GB PCs with 12-16 GB GPUs (streamed blocks)
+# 0.4.1 fixed host-RAM crashes on 32 GB PCs with 12-16 GB GPUs (streamed blocks); 0.4.2 loads models faster with far less
+# host RAM (direct I/O, no huge pages, VAE prefetch during the DiT) and needs no new flags.
+TELA_VERSION = "0.4.2"
 RELEASES = {
-    "linux": ("tela-linux-x86_64.tar.gz", 596331692, "dfe1e2da34dbf6b65445f7e4aa54c6aca468f3afd9bb69a31d169f8ed44ca7c8"),
-    "win32": ("tela-windows-x86_64.zip", 610920903, "4c8044d1f5a84b08f66be4529d98fb18eeaefaceb78d8978057ec4be99b25c9a"),
+    "linux": ("tela-linux-x86_64.tar.gz", 596463513, "e598cec24950085c948d28a2614a621383cce5088c64cc2d23c95cab002ee591"),
+    "win32": ("tela-windows-x86_64.zip", 611012519, "5d60115c916cd2f59e121f8adff126ffb8239261706a8a1c07a94dee7095bf6c"),
 }
 RELEASE_URL = "https://github.com/sfumato-ai/tela/releases/download/v{version}/{name}"
 

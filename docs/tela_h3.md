@@ -10,10 +10,15 @@ presets carry it behind two switches:
   against 32 s dense and 44 s for the ComfyUI branch, with the same identity (ArcFace), lip sync (SyncNet) and background stability
   in 30 paired tests. Dense renders every attention block.
 
+Presets without the switch keep ComfyUI's engine because Tela has no equivalent for what they do: Audio Only, Background Replace,
+Genjutsu FastH3 and Masked Edit, Long Lip Synch and Streaming, RefMod Builder, Video Upscale, the KJNodes Empty Image preset
+(MiniMaxH3PromptWeight conditioning), the Pika H3 Flex presets (context and story windows) and the FastH3 Omni presets (Tela cannot
+load the FastH3 Omni checkpoint: its `final_layer.audio_out` head is 1024 wide where H3 has 32).
+
 ## What it needs
 
-- Tela itself: on first use the node downloads the pinned release (v0.4.1, about 600 MB, checksum-verified) into
-  `ComfyUI/models/tela/v0.4.1`. Linux and Windows, NVIDIA RTX 30xx/40xx/50xx and RTX A-series/PRO (sm_86, sm_89, sm_120), driver
+- Tela itself: on first use the node downloads the pinned release (v0.4.2, about 600 MB, checksum-verified) into
+  `ComfyUI/models/tela/v0.4.2`. Linux and Windows, NVIDIA RTX 30xx/40xx/50xx and RTX A-series/PRO (sm_86, sm_89, sm_120), driver
   with CUDA 12.8+, `ffmpeg` on PATH (the requirements installer provides it). `SECOURSES_TELA_BIN` points to another Tela binary,
   `SECOURSES_TELA_HOME` moves the folder.
 - The preset's own checkpoint and LoRAs (read from the ComfyUI folders, also SwarmUI's through extra_model_paths), plus two files
@@ -43,7 +48,7 @@ Tela; a size (6 to 48 GB) caps it for a GPU you share. Measured on an RTX A6000 
 | whole 48 GB card | 24.1 GB | all 50 | 83 s |
 
 Lower RAM: the text encoder and the streamed DiT blocks live in RAM (memory-mapped when RAM is short, which is slower); Tela
-0.4.1 fixed two crashes of 32 GB RAM PCs with 12-16 GB GPUs.
+0.4.1 fixed two crashes of 32 GB RAM PCs with 12-16 GB GPUs; 0.4.2 loads the models faster with much less host RAM.
 
 When ComfyUI later needs VRAM that does not fit beside a warm Tela server (the same preset with the switch off, another
 workflow), the server is stopped first.

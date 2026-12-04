@@ -606,14 +606,15 @@ def tela_refs_files(refs, folder):
 # ComfyUI's "Unload Models" / "Free model and node cache" (comfy.model_management.unload_all_models) also stops the
 # warm Tela server, so its VRAM is released the way users already release ComfyUI's; this node's own unload call
 # before a render does not.
-_TELA_UNLOAD_GUARD = [False]
+_TELA_UNLOAD_GUARD = rt._SHARED.__dict__.setdefault("GUARD", [False])  # shared by every loaded copy
 
 
 def _install_unload_hook():
     import comfy.model_management as mm
-    if getattr(mm.unload_all_models, "_secourses_tela", False):
+    current = mm.unload_all_models
+    if getattr(current, "_secourses_tela", 0) >= rt.HOOK_VERSION:
         return
-    original = mm.unload_all_models
+    original = getattr(current, "_secourses_original", current)
 
     def unload_all_models(*args, **kwargs):
         result = original(*args, **kwargs)
@@ -622,7 +623,8 @@ def _install_unload_hook():
             rt.SERVER.stop()
         return result
 
-    unload_all_models._secourses_tela = True
+    unload_all_models._secourses_tela = rt.HOOK_VERSION
+    unload_all_models._secourses_original = original
     mm.unload_all_models = unload_all_models
 
 
@@ -630,9 +632,10 @@ def _install_load_hook():
     """ComfyUI loading models that do not fit beside a warm Tela server (for example the same preset with the Tela switch
     off) stops the server first, so ComfyUI never runs short of VRAM because of it."""
     import comfy.model_management as mm
-    if getattr(mm.load_models_gpu, "_secourses_tela", False):
+    current = mm.load_models_gpu
+    if getattr(current, "_secourses_tela", 0) >= rt.HOOK_VERSION:
         return
-    original = mm.load_models_gpu
+    original = getattr(current, "_secourses_original", current)
 
     def load_models_gpu(models, memory_required=0, *args, **kwargs):
         if rt.SERVER.alive() and not _TELA_UNLOAD_GUARD[0]:
@@ -651,7 +654,8 @@ def _install_load_hook():
                 rt.SERVER.stop()
         return original(models, memory_required, *args, **kwargs)
 
-    load_models_gpu._secourses_tela = True
+    load_models_gpu._secourses_tela = rt.HOOK_VERSION
+    load_models_gpu._secourses_original = original
     mm.load_models_gpu = load_models_gpu
 
 

@@ -472,5 +472,11 @@ class Server:
         return None
 
 
-SERVER = Server()
-atexit.register(SERVER.stop)
+# One warm server per process, even when two copies of this node pack load (ComfyUI's custom_nodes and SwarmUI's DLNodes):
+# every copy shares the first one's server, so the VRAM hooks always see the server that is actually running.
+_SHARED = sys.modules.setdefault("_secourses_tela_shared", type(sys)("_secourses_tela_shared"))
+if not hasattr(_SHARED, "SERVER"):
+    _SHARED.SERVER = Server()
+    atexit.register(_SHARED.SERVER.stop)
+SERVER = _SHARED.SERVER
+HOOK_VERSION = 2  # the newest loaded copy's hooks replace an older copy's

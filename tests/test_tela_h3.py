@@ -77,6 +77,29 @@ class Genjutsu(unittest.TestCase):
                 tn.genjutsu_loras(method, "video (character replacement)")
 
 
+class SharedAcrossCopies(unittest.TestCase):
+    """ComfyUI's custom_nodes and SwarmUI's DLNodes can both load this pack: one server, one guard, newest hooks."""
+
+    def test_server_and_guard_are_process_wide(self):
+        shared = sys.modules["_secourses_tela_shared"]
+        self.assertIs(shared.SERVER, rt._SHARED.SERVER)
+        self.assertIs(tn._TELA_UNLOAD_GUARD, shared.GUARD)
+
+    def test_an_older_copys_hook_is_replaced_and_the_original_kept(self):
+        import comfy.model_management as mm
+        current = mm.load_models_gpu
+        original = current._secourses_original
+
+        def older(*a, **k):
+            return original(*a, **k)
+
+        older._secourses_tela, older._secourses_original = 1, original
+        with mock.patch.object(mm, "load_models_gpu", older):
+            tn._install_load_hook()
+            self.assertEqual(mm.load_models_gpu._secourses_tela, rt.HOOK_VERSION)
+            self.assertIs(mm.load_models_gpu._secourses_original, original)
+
+
 class ModelLinks(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

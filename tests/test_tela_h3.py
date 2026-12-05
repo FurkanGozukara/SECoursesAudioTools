@@ -433,5 +433,32 @@ class NodeRender(unittest.TestCase):
         self.assertFalse(rt.SERVER.alive())
 
 
+class FailureReport(unittest.TestCase):
+    """A failed run names its error type, where it was raised and the Tela log, even when the error has no text."""
+
+    def test_an_error_without_text_is_named_with_its_line_and_the_tela_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            server = rt.Server()
+            server.log_path = os.path.join(tmp, "serve_1.log")
+            with open(server.log_path, "w", encoding="utf-8") as handle:
+                handle.write("loading DiT\nCUDA error: no kernel image is available\n")
+            with mock.patch.object(rt, "SERVER", server), \
+                    mock.patch.object(tn.SECoursesTelaH3, "render", side_effect=MemoryError()):
+                with self.assertRaises(RuntimeError) as caught:
+                    tn.SECoursesTelaH3().run(prompt="x")
+        text = str(caught.exception)
+        self.assertTrue(text.startswith("Tela H3 failed: MemoryError: (no message)\nraised at "))
+        self.assertIn("no kernel image is available", text)
+        self.assertIn("serve_1.log", text)
+        self.assertIsInstance(caught.exception.__cause__, MemoryError)
+
+    def test_cancel_and_gpu_out_of_memory_pass_through(self):
+        import comfy.model_management as mm
+        for error in (mm.InterruptProcessingException(), mm.OOM_EXCEPTION("CUDA out of memory")):
+            with mock.patch.object(tn.SECoursesTelaH3, "render", side_effect=error):
+                with self.assertRaises(type(error)):
+                    tn.SECoursesTelaH3().run(prompt="x")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 
 import numpy as np
@@ -427,9 +428,20 @@ class SECoursesTelaH3:
 
     RETURN_TYPES = ("VIDEO", "IMAGE", "AUDIO", "STRING")
     RETURN_NAMES = ("video", "images", "audio", "report")
-    FUNCTION = "render"
+    FUNCTION = "run"
     CATEGORY = "SECourses/MiniMax H3 Tela"
     DESCRIPTION = "MiniMax H3 on the Tela C++/CUDA engine, dense or Spark. ComfyUI loads no H3 model while it runs."
+
+    def run(self, **inputs):
+        """render(), its failures named by error type, the code lines that raised them and the Tela log, so a report
+        that carries only the error text still shows the cause (a MemoryError, for one, has no text of its own)."""
+        import comfy.model_management as mm
+        try:
+            return self.render(**inputs)
+        except (mm.InterruptProcessingException, mm.OOM_EXCEPTION):
+            raise  # ComfyUI's own cancel and out-of-memory handling
+        except Exception as exc:  # noqa: BLE001 - re-raised with its cause chained
+            raise RuntimeError(failure_report(exc)) from exc
 
     def render(self, prompt, width, height, frames, seed, spark, checkpoint, speed_lora, speed_lora_strength, sampler, sigmas,
                shift, cfg, audio_mode, first_frame=None, audio=None, noise=None, references=None, continuation_frame=None,
@@ -595,6 +607,20 @@ class SECoursesTelaH3:
         components = video.get_components()
         images = components.images if decode_frames else components.images[:1]
         return (video, images, components.audio if components.audio is not None else silent, report)
+
+
+def failure_report(exc):
+    """The error text of a failed Tela render: type, message, the innermost code lines and the Tela server log's tail."""
+    text = str(exc).strip()
+    where = " < ".join(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}"
+                       for f in reversed(traceback.extract_tb(exc.__traceback__)[-3:]))
+    lines = [f"Tela H3 failed: {type(exc).__name__}: {text or '(no message)'}", f"raised at {where}"]
+    tail = rt.SERVER.tail(12).strip()
+    if tail and tail.splitlines()[-1] not in text:
+        lines.append("Tela server log, last lines:\n" + tail)
+    if rt.SERVER.log_path:
+        lines.append(f"Full Tela log: {rt.SERVER.log_path}")
+    return "\n".join(lines)
 
 
 def _components(images, audio):

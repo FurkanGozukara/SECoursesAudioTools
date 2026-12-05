@@ -61,6 +61,8 @@ workflow), the server is stopped first.
   changed setting restarts it. `after_render`: keep warm (default), free VRAM, or stop server. ComfyUI's Unload Models / Free model
   and node cache also stop it. Cancel in ComfyUI stops the server (a Tela render cannot be aborted otherwise).
 - Before a render the node unloads ComfyUI's own models.
+- A failure's error text names its error type, the code lines that raised it and the last lines of the Tela server log
+  (`models/tela/logs/serve_<pid>.log`), also when the error has no text of its own (SwarmUI shows only this text).
 - Inputs: prompt (the final prompt the ComfyUI branch encodes), width, height, frames (0: from the audio length on the 17k+5
   grid), seed or a `RandomNoise` node, first and last frame, audio (forced: the locked soundtrack drives the lips; generate; none),
   reference gallery entries, reference images, a guide video, a LORA_STACK and extra LoRA lines (`file:strength[:fold|branch|ref]`).

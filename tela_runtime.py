@@ -464,7 +464,8 @@ class Server:
                 if "value" not in result:
                     raise RuntimeError("Tela server stopped during the render:\n" + self.tail())
         if "error" in result:
-            raise RuntimeError(f"{result['error']}\n{self.tail(12)}")
+            error = result["error"]
+            raise RuntimeError(f"Tela /render request failed: {type(error).__name__}: {error}\n{self.tail(12)}")
         reply = result["value"]
         if not reply.get("ok", False):
             raise RuntimeError(f"Tela render failed: {json.dumps(reply)[:3000]}")

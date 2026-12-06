@@ -160,6 +160,9 @@ class ModelLinks(unittest.TestCase):
             self.assertIn(name, text)
         self.assertNotIn(rt.VIDEO_VAE, text)  # the FP16 Video VAE is optional since Tela 0.4.6
         self.assertIn("huggingface.co/Comfy-Org/MiniMax-H3", text)
+        # the folders ComfyUI searched, so a file kept in a folder the backend does not scan shows at once
+        import folder_paths
+        self.assertIn("text_encoders: " + "; ".join(folder_paths.get_folder_paths("text_encoders")), text)
 
     def test_either_video_vae_file_is_enough(self):
         store = {}

@@ -279,9 +279,12 @@ def model_view(image_mode=False, extra=None):
     if image_mode and not any(n in found["vae"] for n in IMAGE_VAES):
         missing.append(("vae", IMAGE_VAES[1]))
     if missing:
+        import folder_paths
         rows = "\n".join(f"  models/{c}/{n}" + (f"  <- {DOWNLOADS[n]}" if n in DOWNLOADS else "") for c, n in missing)
+        # the folders ComfyUI scans (its own, extra_model_paths.yaml and SwarmUI's), so a file kept elsewhere shows at once
+        searched = "\n".join(f"  {c}: " + "; ".join(folder_paths.get_folder_paths(c)) for c in sorted({c for c, _ in missing}))
         raise FileNotFoundError("Tela needs these model files (download them with the SwarmUI model downloader's MiniMax H3 "
-                                "bundle, or from the links):\n" + rows)
+                                "bundle, or from the links):\n" + rows + "\nComfyUI looks for them in these folders:\n" + searched)
     view = os.path.join(home(), "models")
     with _LOCK:
         for category, files in found.items():

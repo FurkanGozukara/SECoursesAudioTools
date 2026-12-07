@@ -32,8 +32,8 @@ RELEASES = {
 }
 RELEASE_URL = "https://github.com/sfumato-ai/tela/releases/download/v{version}/{name}"
 
-# Files Tela finds by name in <models>/vae and <models>/text_encoders (it does not search subfolders). The DiT checkpoint
-# and the LoRAs are passed by absolute path.
+# Files Tela finds by name in <models>/vae and <models>/text_encoders. Tela reads every model as <models>/<category>/<name>
+# (diffusion_models, loras, text_encoders, vae) and searches no subfolder.
 TEXT_ENCODER = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
 VIDEO_VAE_INT8 = "minimax_h3_video_vae_int8_convrot.safetensors"  # INT8 decoder plus the full encoder (Tela 0.4.6+)
@@ -207,8 +207,12 @@ def _same_file(a, b):
 
 
 def _junction(link, target):
-    subprocess.run(["cmd", "/c", "mklink", "/J", link, target], check=True, capture_output=True,
-                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    """A directory junction `link` -> `target`. mklink prints why it failed (a drive without NTFS, a network drive) to
+    stderr, so a failure carries that text."""
+    done = subprocess.run(["cmd", "/c", "mklink", "/J", link, target], capture_output=True, encoding="oem", errors="replace",
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if done.returncode:
+        raise OSError(f"mklink /J failed: {(done.stderr or done.stdout).strip() or f'exit code {done.returncode}'}")
 
 
 def _is_junction(path):
@@ -244,18 +248,36 @@ def link_category(view, category, files):
             failed[name] = exc
     if not failed:
         return folder
+    reasons = "; ".join(f"{k}: {v}" for k, v in failed.items())
     if sys.platform == "win32" and len(parents) == 1 and not any(os.scandir(folder)):
         os.rmdir(folder)
-        _junction(folder, next(iter(parents)))
+        try:
+            _junction(folder, next(iter(parents)))
+        except OSError as exc:
+            raise OSError(f"Tela cannot link {sorted(failed)} into {folder}. Hard link: {reasons}. Junction: {exc}") from exc
         return folder
     raise OSError(f"Tela needs {sorted(failed)} in one folder it can read. Turn on Windows Developer Mode (allows links), "
-                  f"or keep these files on the same drive as {view}, or in one folder: " + "; ".join(f"{k}: {v}" for k, v in failed.items()))
+                  f"or keep these files on the same drive as {view}, or in one folder: " + reasons)
+
+
+def models_root(found):
+    """The folder that already holds every file of `found` ({category: {name: path}}) as <folder>/<category>/<name>
+    (ComfyUI's own models folder, as a rule), or None. Tela reads exactly these paths, so that folder serves as --models."""
+    roots = {}
+    for category, files in found.items():
+        for name, path in files.items():
+            folder, base = os.path.split(os.path.abspath(path))
+            if os.path.normcase(base) != os.path.normcase(name) or os.path.normcase(os.path.basename(folder)) != os.path.normcase(category):
+                return None
+            roots[os.path.normcase(os.path.dirname(folder))] = os.path.dirname(folder)
+    return next(iter(roots.values())) if len(roots) == 1 else None
 
 
 def model_view(image_mode=False, extra=None):
     """The folder passed as Tela's --models: vae/, text_encoders/, and the DiT and LoRAs of this run (`extra`,
-    {category: {file name: absolute path}}) as links to the ComfyUI model files. Tela gets bare file names: its
-    `file:strength` syntax cannot carry a Windows drive colon."""
+    {category: {file name: absolute path}}) as links to the ComfyUI model files; where no link can be made, the folder
+    that holds them all (models_root). Tela gets bare file names: its `file:strength` syntax cannot carry a Windows drive
+    colon."""
     needed = {"text_encoders": [TEXT_ENCODER], "vae": [AUDIO_VAE]}
     optional = {"vae": [VIDEO_VAE_INT8, VIDEO_VAE] + list(IMAGE_VAES)}
     found, missing = {"text_encoders": {}, "vae": {}}, []
@@ -287,10 +309,21 @@ def model_view(image_mode=False, extra=None):
                                 "bundle, or from the links):\n" + rows + "\nComfyUI looks for them in these folders:\n" + searched)
     view = os.path.join(home(), "models")
     with _LOCK:
-        for category, files in found.items():
-            # one folder per category: when the files sit in different folders, the junction fallback is impossible,
-            # so the per-file links are the only route
-            link_category(view, category, files)
+        try:
+            for category, files in found.items():
+                # one folder per category: when the files sit in different folders, the junction fallback is impossible,
+                # so the per-file links are the only route
+                link_category(view, category, files)
+        except OSError as exc:
+            # a drive without links (exFAT, FAT32, a network share): Tela reads the files in place when one folder holds
+            # them all, on the drive of its working folder (the node passes --models relative to it)
+            root = models_root(found)
+            if root is None or os.path.splitdrive(root)[0].casefold() != os.path.splitdrive(view)[0].casefold():
+                raise OSError(f"{exc}\nWithout links Tela also reads the files in place when one folder on the drive of {view} "
+                              f"holds every one of them directly in its {', '.join(sorted(found))} subfolders, "
+                              f"as ComfyUI's models folder does") from exc
+            log(f"this drive takes no links: Tela reads the model files in place from {root}")
+            return root
     return view
 
 

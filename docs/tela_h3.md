@@ -27,9 +27,12 @@ load the FastH3 Omni checkpoint: its `final_layer.audio_out` head is 1024 wide w
   missing file is named with its download link). Since Tela 0.4.6 the INT8 ConvRot Video VAE file carries the full encoder, so
   the 5.2 GB `minimax_h3_video_vae_fp16.safetensors` is optional; when it is present Tela encodes with it.
 
-Tela reads its models from one folder, so the node links the files it needs into `models/tela/models` (symbolic links, else hard
-links, else on Windows a folder junction to the one folder that holds them). Inputs and outputs live in `models/tela/io`
-(folders older than a day are removed); Tela gets relative paths there.
+Tela reads its models from one folder, as `<folder>/<category>/<file name>` (`diffusion_models`, `loras`, `text_encoders`, `vae`),
+so the node links the files it needs into `models/tela/models` (symbolic links, else hard links, else on Windows a folder junction
+to the one folder that holds them). On a drive that takes no links at all (exFAT, FAT32, a network share) Tela reads the files in
+place when one folder on that drive holds every one of them directly in those subfolders, as ComfyUI's `models` folder does;
+otherwise the error names each link's own failure (mklink's message included) and that way out. Inputs and outputs live in
+`models/tela/io` (folders older than a day are removed); Tela gets relative paths there.
 
 ## VRAM: 8 GB to 96 GB cards
 

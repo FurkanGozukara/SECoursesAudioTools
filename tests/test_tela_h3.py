@@ -3,9 +3,11 @@ node render against a stand-in server (tests/fake_tela_serve.py; no GPU, no Tela
 
 Run from the ComfyUI directory:  python -m unittest custom_nodes.SECoursesAudioTools.tests.test_tela_h3
 """
+import contextlib
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import types
@@ -150,6 +152,59 @@ class ModelLinks(unittest.TestCase):
                 mock.patch.object(rt.os, "link", side_effect=OSError("other drive")):
             with self.assertRaisesRegex(OSError, "Developer Mode"):
                 rt.link_category(os.path.join(self.root, "view"), "vae", files)
+
+    def test_a_refused_junction_carries_mklinks_own_reason(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows junction")
+        # a real refusal (the link name exists): mklink writes its reason to stderr in the console code page
+        with self.assertRaisesRegex(OSError, r"mklink /J failed: \S"):
+            rt._junction(self.src, self.root)
+        refused = subprocess.CompletedProcess([], 1, "", "Local NTFS volumes are required to complete the operation.\r\n")
+        with mock.patch.object(rt.os, "symlink", side_effect=OSError("no privilege")), \
+                mock.patch.object(rt.os, "link", side_effect=OSError("not supported")), \
+                mock.patch.object(rt.subprocess, "run", return_value=refused):
+            with self.assertRaisesRegex(OSError, "Hard link: .*not supported.*Junction: .*Local NTFS volumes are required"):
+                rt.link_category(os.path.join(self.root, "view"), "vae", self.files)
+
+    def _comfy_models(self, lora_folder="loras"):
+        """A ComfyUI models folder with the files Tela needs, a DiT and a LoRA: (folder, {name: path}, extra)."""
+        comfy = os.path.join(self.root, "comfy", "models")
+        store = {}
+        for folder, name in (("text_encoders", rt.TEXT_ENCODER), ("vae", rt.AUDIO_VAE), ("vae", rt.VIDEO_VAE_INT8),
+                             ("diffusion_models", "h3.safetensors"), (lora_folder, "turbo.safetensors")):
+            store[name] = os.path.join(comfy, folder, name)
+            os.makedirs(os.path.dirname(store[name]), exist_ok=True)
+            open(store[name], "wb").write(name.encode())
+        extra = {"diffusion_models": {"h3.safetensors": store["h3.safetensors"]},
+                 "loras": {"turbo.safetensors": store["turbo.safetensors"]}}
+        return comfy, store, extra
+
+    def _without_links(self, comfy, store):
+        """A drive without symbolic links, hard links or junctions (exFAT, FAT32, a network share)."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.dict(os.environ, {"SECOURSES_TELA_HOME": os.path.join(comfy, "tela")}))
+        stack.enter_context(mock.patch.object(rt, "find_model", side_effect=lambda c, n: store.get(n)))
+        stack.enter_context(mock.patch.object(rt.os, "symlink", side_effect=OSError("no privilege")))
+        stack.enter_context(mock.patch.object(rt.os, "link", side_effect=OSError("not supported")))
+        stack.enter_context(mock.patch.object(rt, "_junction", side_effect=OSError("mklink /J failed: Local NTFS volumes are required")))
+        return stack
+
+    def test_without_any_link_tela_reads_the_comfyui_models_folder_in_place(self):
+        comfy, store, extra = self._comfy_models()
+        with self._without_links(comfy, store):
+            view = rt.model_view(extra=extra)
+        self.assertEqual(os.path.normcase(view), os.path.normcase(comfy))
+        for name, path in store.items():  # Tela's own lookup: <models>/<category>/<name>
+            self.assertTrue(os.path.samefile(os.path.join(view, os.path.basename(os.path.dirname(path)), name), path))
+        # the node passes --models relative to the server's working folder
+        io = os.path.join(comfy, "tela", "io")
+        self.assertEqual(os.path.normcase(os.path.normpath(os.path.join(io, os.path.relpath(view, io)))), os.path.normcase(comfy))
+
+    def test_without_any_link_files_outside_one_models_folder_fail_with_the_way_out(self):
+        comfy, store, extra = self._comfy_models(lora_folder=os.path.join("loras", "speed"))
+        with self._without_links(comfy, store):
+            with self.assertRaisesRegex(OSError, "(?s)Local NTFS volumes are required.*reads the files in place"):
+                rt.model_view(extra=extra)
 
     def test_missing_models_list_their_download_links(self):
         with mock.patch.object(rt, "find_model", return_value=None):

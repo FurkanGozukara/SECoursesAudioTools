@@ -28,6 +28,14 @@ const PROFILES = {
         button: "+ Add identity photo",
         keep: ["match_batch_init_media"],
     },
+    // Vidu S3 Avatar Mini: SEViduS3Inputs (prompt box + up to 3 reference images + folder batches)
+    vidu_s3_avatar: {
+        hint: "Optional: up to 3 reference images (clothing, a prop, a background) named @image1 to @image3 in the prompt. The portrait goes in 2. PHOTO OR VIDEO. + Prompt makes one video per prompt. A folder batch pairs name.txt with name.png/jpg and name.wav/mp3.",
+        empty: "Optional reference images (@image1 to @image3): drop, paste or + Add. The portrait goes in 2. PHOTO OR VIDEO.",
+        counter: count => `${count} reference image${count === 1 ? "" : "s"} (up to 3 are used)`,
+        button: "+ Add reference images",
+        keep: ["match_batch_init_media"],
+    },
     // Viggle Remake: SEViggleRemakePlan (@video1 = the clip to remake, @image1..@image4 = the new characters)
     viggle_remake: {
         hint: "Add your video (@video1; trim it with ✂ Load + trim) and photos of the new characters (@image1 to @image4). Then write who becomes whom, e.g. 'Elon Musk (@image1) replaces the man in the dark blazer'. For a video edit, write the change.",

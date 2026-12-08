@@ -587,11 +587,12 @@ class SEViduS3Inputs:
                         "describe_clip": ("CLIP", {"lazy": True, "tooltip": "Qwen3.5 9B INT8 ConvRot (Load CLIP, type minimax). "
                                                    "Loaded only while auto_describe is ON."})}}
 
-    def check_lazy_status(self, scene, references=None, performance="speech", audio=None, image=None, auto_describe=True,
-                          describe_clip=None):
+    def check_lazy_status(self, scene, performance="speech", auto_describe=True, **inputs):
+        # An unconnected describe_clip is absent here (older workflows); a connected one not evaluated yet is None.
         text = (scene or "").strip()
         full = text.startswith(("[", "{")) or "# Dynamic Description" in text
-        return ["describe_clip"] if auto_describe and not full and describe_clip is None else []
+        wanted = auto_describe and not full and "describe_clip" in inputs and inputs["describe_clip"] is None
+        return ["describe_clip"] if wanted else []
 
     RETURN_TYPES = ("STRING", "AUDIO", "IMAGE", "IMAGE")
     RETURN_NAMES = ("prompt", "audio", "image", "reference_images")

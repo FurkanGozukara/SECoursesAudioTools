@@ -80,9 +80,10 @@ class ViduS3Tests(unittest.TestCase):
     def test_inputs_work_without_the_gallery_and_only_ask_for_the_writer_when_needed(self):
         import torch
         node = vidu.SEViduS3Inputs()
-        self.assertEqual(node.check_lazy_status("", auto_describe=True), ["describe_clip"])
-        self.assertEqual(node.check_lazy_status("[{\"time_range\": [0, 4], \"prompt\": \"x\"}]", auto_describe=True), [])
-        self.assertEqual(node.check_lazy_status("", auto_describe=False), [])
+        self.assertEqual(node.check_lazy_status("", auto_describe=True, describe_clip=None), ["describe_clip"])
+        self.assertEqual(node.check_lazy_status("", auto_describe=True), [])  # older workflows: writer not connected
+        self.assertEqual(node.check_lazy_status("[{\"time_range\": [0, 4], \"prompt\": \"x\"}]", auto_describe=True, describe_clip=None), [])
+        self.assertEqual(node.check_lazy_status("", auto_describe=False, describe_clip=None), [])
         audio = {"waveform": torch.zeros(1, 1, 48000 * 5), "sample_rate": 48000}
         image = torch.zeros(1, 64, 64, 3)
         result = node.build("", performance="speech", audio=audio, image=image, auto_describe=False)["result"]

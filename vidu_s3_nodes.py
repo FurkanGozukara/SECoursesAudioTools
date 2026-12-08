@@ -13,6 +13,7 @@ Native ComfyUI port of shengshu-ai/Vidu-S3 (engine/apps/validate_transformers.py
 import json
 import math
 import os
+import re
 import time
 
 import numpy as np
@@ -431,11 +432,131 @@ def easy_prompt(action, duration, performance, references):
         prompt = "\n\n".join((
             f"# Multimodal Input Description\n{images}",
             f"# Visual Style\n{VISUAL_STYLE}",
-            "# Static Description\n<Subject1>: The person from the first frame, with the same face, hair, makeup, clothing "
-            "and accessories.\n<Scene1>: The same setting from the first frame. The background, lights and decor stay in place.",
+            "# Static Description\n<Subject1>: The person from the first frame, with the same face, hair, clothing and "
+            "accessories.\n<Scene1>: The same setting from the first frame. The background, lights and decor stay in place.",
             f"# Retention Analysis\n{retention}",
             f"# Shot Overview\nIn <Scene1>: {action}",
             f"# Dynamic Description\nAt 0.0-{length:.1f} seconds, {opening} {action}\n\n{MOUTH[performance]}",
+            f"# Frame Overlays\n{OVERLAYS}"))
+        timeline.append({"time_range": [start, start + length], "prompt": prompt})
+        start += length
+    return json.dumps(timeline, ensure_ascii=False, indent=1)
+
+
+DESCRIBE = """Look at this photo. A video model will animate the person in it to speak or sing, and needs a precise description of what the photo shows. Reply with exactly these four lines and nothing else:
+SUBJECT: ...
+SCENE: ...
+STYLE: ...
+FRAMING: ...
+
+Format example (it describes a different photo; describe THIS photo):
+SUBJECT: The man from the first frame, with short silver-grey hair, a clean-shaven face, round tortoiseshell glasses and blue eyes, wearing a navy suit jacket, a white shirt and a burgundy tie.
+SCENE: The same office from the first frame: a tall window with a city view at screen-left, a dark wooden bookcase at screen-right, a green desk lamp and a laptop on the desk in the lower foreground.
+STYLE: A photorealistic horizontal corporate interview recording, with soft daylight from the window on the left, a warm lamp glow and a softly blurred background.
+FRAMING: eye-level horizontal medium shot, framing <Subject1> from just above the head to the waist
+
+Rules: SUBJECT starts with "The man", "The woman", "The boy", "The girl" or "The person", exactly as the photo shows, then the hair, the face (glasses, beard, eye colour) and the clothing and accessories. SCENE names the place and its main objects with their positions (screen-left, screen-right, foreground). STYLE says what the image is (a photorealistic photo, an illustration, a 3D render, a painting), its look and its light. FRAMING gives the camera angle, the shot size and what the frame shows from top to bottom. Plain English, one line each, no names, nothing you cannot see."""
+DESCRIBE_KEYS = ("SUBJECT", "SCENE", "STYLE", "FRAMING")
+SUBJECT_WORDS = {"man": "his", "boy": "his", "gentleman": "his", "woman": "her", "girl": "her", "lady": "her"}
+
+
+def describe_photo(clip, image):
+    """Qwen3.5 9B (or any TextGenerate-capable CLIP) describes the portrait: subject, scene, style and framing lines, or None."""
+    from comfy_extras.nodes_textgen import TextGenerateV2
+    frame = image[:1]
+    h, w = frame.shape[1:3]
+    scale = min(1.0, math.sqrt(1.0e6 / float(h * w)))
+    if scale < 1.0:
+        size = (max(32, round(w * scale / 32) * 32), max(32, round(h * scale / 32) * 32))
+        pil = to_pil(frame).resize(size, Image.Resampling.LANCZOS)
+        frame = torch.from_numpy(np.asarray(pil).astype(np.float32) / 255.0)[None]
+    answer = TextGenerateV2.execute(clip=clip, prompt=DESCRIBE, max_length=420, sampling_mode={"sampling_mode": "off"},
+                                    thinking=False, images={"image1": frame}).args[0]
+    answer = re.sub(r"<think>.*?</think>", "", answer, flags=re.S)
+    found = {}
+    for key in DESCRIBE_KEYS:
+        match = re.search(rf"^\s*\**{key}\**\s*:\s*(.+?)\s*$", answer, flags=re.M)
+        if match:
+            found[key] = match.group(1).strip().strip("*").strip()
+    if len(found) < 4 or not found["SUBJECT"].lower().startswith("the "):
+        print(f"[Vidu-S3] the photo description was not usable, the plain template is used. Answer: {answer[:400]!r}", flush=True)
+        return None
+    noun = re.match(r"the\s+(\w+)", found["SUBJECT"].lower()).group(1)
+    found["POS"] = SUBJECT_WORDS.get(noun, "their")
+    for key in ("SUBJECT", "SCENE", "STYLE"):
+        if found[key][-1] not in ".!?":
+            found[key] += "."
+    found["FRAMING"] = found["FRAMING"].rstrip(". ")
+    if "<Subject1>" not in found["FRAMING"]:
+        found["FRAMING"] = re.sub(r"\b(the|a) (man|woman|boy|girl|person)\b", "<Subject1>", found["FRAMING"], count=1, flags=re.I)
+    return found
+
+
+BEATS = {
+    "speech": (
+        ("faces the camera and begins speaking in a calm, confident tone",
+         "<Subject1> looks directly into the lens with a friendly, attentive expression, natural blinks and a slight lift of "
+         "{pos} brows on the first words. {Pos} head stays centered at the same height and distance, with only small, natural "
+         "tilts and gentle nods that follow the rhythm of {pos} sentences. {Pos} shoulders stay relaxed and level.",
+         "At short pauses {pos} lips meet softly before {pos} next words."),
+        ("continues talking to the camera with focused, sincere emphasis",
+         "<Subject1> keeps {pos} eyes on the lens with a focused, sincere expression, {pos} brows drawing together slightly on "
+         "important words and relaxing again between phrases, with natural blinks. {Pos} head stays centered, making a small "
+         "affirming nod on a key phrase and then settling level again. {Pos} shoulders stay still and relaxed.",
+         "At the pauses between sentences {pos} lips meet softly with a small breath."),
+        ("finishes speaking and settles into a calm, attentive closed-lip smile toward the camera",
+         "<Subject1> keeps talking to the lens with a calm, confident expression and natural blinks. On the final words {pos} "
+         "expression softens, and after the last word {pos} lips close and {pos} jaw settles into a relaxed resting "
+         "expression with a slight smile, {pos} eyes still on the lens and {pos} shoulders relaxed.",
+         "Once silent, {pos} lips stay relaxed and gently closed.")),
+    "singing": (
+        ("faces the camera and begins singing with warm feeling",
+         "<Subject1> sings toward the lens with an open, expressive face, natural blinks and {pos} brows lifting on the higher "
+         "notes. {Pos} head sways gently with the rhythm and {pos} shoulders move slightly with each breath.",
+         "Between phrases {pos} lips close briefly for a breath."),
+        ("keeps singing with growing emotion",
+         "<Subject1> sings with deeper emotion, {pos} eyes on the lens or closing briefly on long notes, {pos} brows rising and "
+         "relaxing with the melody. {Pos} head tilts and sways softly with the beat, and {pos} shoulders stay loose.",
+         "Between phrases {pos} lips close briefly with a quick breath."),
+        ("sings the last phrase and settles into a calm, satisfied expression",
+         "<Subject1> carries the final phrase with feeling, {pos} brows lifting on the last long note. After the final note "
+         "{pos} lips close and {pos} face settles into a calm, satisfied expression, {pos} eyes back on the lens.",
+         "Once the song ends, {pos} lips stay relaxed and gently closed.")),
+}
+
+
+def detailed_prompt(desc, action, duration, performance, references):
+    """The detailed per-segment timeline (the shape that kept faces truest in our tests): the photo's own subject, scene,
+    style and framing in every segment, a beginning, middle and ending beat, and the official mouth description."""
+    pos = desc["POS"]
+    fill = lambda text: text.replace("{pos}", pos).replace("{Pos}", pos.capitalize())
+    action = (action or "").strip()
+    if action and action[-1] not in ".!?":
+        action += "."
+    images = "\n".join(f"<Image{i}>: Reference image {i}." for i in range(1, references + 1)) or "None"
+    retention = ("\n".join(f"<Subject1>: <Image{i}> weak_reference - borrows the look shown in reference image {i}."
+                           for i in range(1, references + 1)) or "None")
+    static = (f"# Static Description\n<Subject1>: {desc['SUBJECT']}\n<Scene1>: {desc['SCENE']} The background, lights and "
+              "decor stay in place.")
+    parts = _segments(duration)
+    beats = BEATS[performance]
+    timeline, start = [], 0.0
+    for index, length in enumerate(parts):
+        if len(parts) == 1:
+            beat = (beats[0][0], beats[0][1] + " " + beats[2][1].split(". ", 1)[1], beats[2][2])
+        else:
+            beat = beats[0] if index == 0 else beats[2] if index == len(parts) - 1 else beats[1]
+        camera = (f"the camera stays fixed in the initial {desc['FRAMING']}, with the framing and background unchanged throughout."
+                  if index == 0 else f"the camera holds the same {desc['FRAMING']} without any movement or reframing.")
+        overview = f"In <Scene1>, <Subject1> {beat[0]}." + (f" {action}" if action else "")
+        behaviour = action if action else fill(beat[1])
+        prompt = "\n\n".join((
+            f"# Multimodal Input Description\n{images}",
+            f"# Visual Style\n{desc['STYLE']}",
+            static,
+            f"# Retention Analysis\n{retention}",
+            f"# Shot Overview\n{overview}",
+            f"# Dynamic Description\nAt 0.0-{length:.1f} seconds, {camera}\n\n{behaviour}\n\n{MOUTH[performance]} {fill(beat[2])}",
             f"# Frame Overlays\n{OVERLAYS}"))
         timeline.append({"time_range": [start, start + length], "prompt": prompt})
         start += length
@@ -452,9 +573,25 @@ class SEViduS3Inputs:
         return {"required": {
             "scene": ("STRING", {"forceInput": True, "tooltip": "From the prompt box. A short instruction is wrapped into the "
                                  "official seven-section caption; a full seven-section prompt or a JSON timeline is used as written."}),
-            "references": ("SECOURSES_REF_PACK",),
             "performance": (["speech", "singing"], {"default": "speech"}),
-        }, "optional": {"audio": ("AUDIO",), "image": ("IMAGE",)}}
+        }, "optional": {"references": ("SECOURSES_REF_PACK", {"tooltip": "The reference gallery (soundtrack, photo, up to 3 "
+                                                              "references). Optional when audio and image are connected."}),
+                        "audio": ("AUDIO",), "image": ("IMAGE",),
+                        "auto_describe": ("BOOLEAN", {"default": True, "label_on": "ON: Qwen3.5 9B describes your photo (best)",
+                                                      "label_off": "OFF: plain template", "tooltip":
+                                                      "ON with the prompt writer connected: Qwen3.5 9B looks at your photo and writes "
+                                                      "who it shows (man or woman, hair, glasses, beard, clothes), the place, the style "
+                                                      "and the framing into every segment of the prompt, which keeps the face true to "
+                                                      "the photo. Your scene prompt, if any, is kept. A full seven-section prompt or "
+                                                      "JSON timeline is always used as written."}),
+                        "describe_clip": ("CLIP", {"lazy": True, "tooltip": "Qwen3.5 9B INT8 ConvRot (Load CLIP, type minimax). "
+                                                   "Loaded only while auto_describe is ON."})}}
+
+    def check_lazy_status(self, scene, references=None, performance="speech", audio=None, image=None, auto_describe=True,
+                          describe_clip=None):
+        text = (scene or "").strip()
+        full = text.startswith(("[", "{")) or "# Dynamic Description" in text
+        return ["describe_clip"] if auto_describe and not full and describe_clip is None else []
 
     RETURN_TYPES = ("STRING", "AUDIO", "IMAGE", "IMAGE")
     RETURN_NAMES = ("prompt", "audio", "image", "reference_images")
@@ -463,7 +600,8 @@ class SEViduS3Inputs:
     DESCRIPTION = ("Joins the prompt box, the soundtrack, the portrait and up to 3 reference images for Vidu S3 Avatar. "
                    "Folder batches pair name.txt with name.png/jpg and name.wav/mp3 automatically.")
 
-    def build(self, scene, references, performance="speech", audio=None, image=None):
+    def build(self, scene, references=None, performance="speech", audio=None, image=None, auto_describe=True,
+              describe_clip=None):
         references = references if isinstance(references, dict) else {}
         if references.get("init_audio"):
             audio = _load_audio_file(_entry_path(references["init_audio"]))
@@ -487,7 +625,17 @@ class SEViduS3Inputs:
                 text = text.replace(token, f"<Image{i}>")
         if not text.startswith(("[", "{")) and "# Dynamic Description" not in text:
             duration = max(0.5, math.ceil(_audio_seconds(audio) * 2) / 2)
-            text = easy_prompt(text, duration, performance, len(refs))
+            desc = None
+            if auto_describe and describe_clip is not None:
+                try:
+                    desc = describe_photo(describe_clip, image)
+                except Exception as error:
+                    print(f"[Vidu-S3] the photo description failed ({error}); the plain template is used.", flush=True)
+            if desc:
+                print(f"[Vidu-S3] photo described: {desc['SUBJECT']}", flush=True)
+                text = detailed_prompt(desc, text, duration, performance, len(refs))
+            else:
+                text = easy_prompt(text, duration, performance, len(refs))
         return {"ui": {"text": [text]}, "result": (text, audio, image, refs or None)}
 
 

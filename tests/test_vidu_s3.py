@@ -49,5 +49,48 @@ class ViduS3Tests(unittest.TestCase):
         self.assertEqual(vidu.parse_timeline(json.dumps(timeline))[2][1], timeline[2]["time_range"][1])
 
 
+    DESC = {"SUBJECT": "The man from the first frame, with short black hair and a navy blazer.",
+            "SCENE": "The same studio from the first frame, with a dark stage behind him.",
+            "STYLE": "A photorealistic horizontal studio recording.",
+            "FRAMING": "eye-level medium shot, framing <Subject1> from the head to the waist", "POS": "his"}
+
+    def test_detailed_prompt_keeps_the_described_man_and_framing_in_every_segment(self):
+        timeline = json.loads(vidu.detailed_prompt(self.DESC, "", 13.2, "speech", references=0))
+        self.assertEqual([t["time_range"] for t in timeline], [[0.0, 4.5], [4.5, 9.0], [9.0, 13.5]])
+        for item in timeline:
+            prompt = item["prompt"]
+            self.assertEqual(prompt.count("\n# ") + 1, 7)
+            self.assertIn("<Subject1>: The man from the first frame", prompt)
+            self.assertIn(self.DESC["FRAMING"], prompt)
+            self.assertIn(vidu.MOUTH["speech"], prompt)
+            self.assertNotIn("{pos}", prompt)
+            self.assertNotIn("{Pos}", prompt)
+            self.assertNotIn("makeup", prompt)
+        self.assertIn("camera stays fixed in the initial", timeline[0]["prompt"])
+        self.assertIn("holds the same", timeline[1]["prompt"])
+
+    def test_detailed_prompt_uses_the_action_and_merges_a_single_segment(self):
+        timeline = json.loads(vidu.detailed_prompt(self.DESC, "He presents the new earbuds", 4.0, "singing", references=1))
+        self.assertEqual(len(timeline), 1)
+        prompt = timeline[0]["prompt"]
+        self.assertIn("He presents the new earbuds.", prompt)
+        self.assertIn("<Image1>: Reference image 1.", prompt)
+        self.assertIn(vidu.MOUTH["singing"], prompt)
+
+    def test_inputs_work_without_the_gallery_and_only_ask_for_the_writer_when_needed(self):
+        import torch
+        node = vidu.SEViduS3Inputs()
+        self.assertEqual(node.check_lazy_status("", auto_describe=True), ["describe_clip"])
+        self.assertEqual(node.check_lazy_status("[{\"time_range\": [0, 4], \"prompt\": \"x\"}]", auto_describe=True), [])
+        self.assertEqual(node.check_lazy_status("", auto_describe=False), [])
+        audio = {"waveform": torch.zeros(1, 1, 48000 * 5), "sample_rate": 48000}
+        image = torch.zeros(1, 64, 64, 3)
+        result = node.build("", performance="speech", audio=audio, image=image, auto_describe=False)["result"]
+        self.assertEqual(len(json.loads(result[0])), 1)
+        self.assertIs(result[1], audio)
+        self.assertIsNone(result[3])
+        self.assertIn("references", vidu.SEViduS3Inputs.INPUT_TYPES()["optional"])
+
+
 if __name__ == "__main__":
     unittest.main()

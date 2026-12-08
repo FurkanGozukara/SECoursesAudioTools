@@ -13,7 +13,7 @@ needed at run time.
 | `SEViduS3TextEncoderLoader` | T5Gemma 9B encoder with its tokenizer inside one file (`Vidu_S3_T5Gemma_9B_Encoder_INT8_ConvRot.safetensors`); INT8 weights, BF16 math. |
 | `SEViduS3AudioEncoderLoader` | DAC (48 kHz) and wav2vec2 base 960h audio encoders. |
 | `SEViduS3PromptEncode` | Encodes a plain prompt (wrapped into the official seven-section prompt, one segment per 3 to 5 s) or a JSON timeline (`[{"time_range": [0, 4.5], "prompt": "..."}]`, used as written). |
-| `SEViduS3Inputs` | Joins the SECourses prompt box (gallery profile `vidu_s3_avatar`: up to 3 reference images, + Prompt batches, folder batches), the soundtrack and the portrait, and adds the speech or singing mouth description. |
+| `SEViduS3Inputs` | Joins the SECourses prompt box (gallery profile `vidu_s3_avatar`: up to 3 reference images, + Prompt batches, folder batches; optional when audio and image are connected directly, as in SwarmUI), the soundtrack and the portrait, and adds the speech or singing mouth description. With `auto_describe` on and Qwen3.5 9B connected to `describe_clip` (Load CLIP, type minimax), the model describes the photo (man or woman, hair, glasses, beard, clothes, place, style, framing) and the node writes the detailed per-segment timeline with that description in every segment; the prompt box text becomes the action. A plain template without the photo's description let faces drift (a man's face turned feminine in our A/B). |
 | `SEViduS3AvatarSampler` | The whole generation: audio features, 0.5 s backbone chunks (3 Euler steps, KV cache of 2 sink + 5 recent chunks), the 2x refiner fed back with the previous decoded frame, LightVAE or full Wan 2.2 streaming decode, optional CodeFormer mouth enhancement, streaming H.264 export with the original audio, live preview and a JSON report (timings, peak VRAM). |
 
 ## Options on the sampler
@@ -26,7 +26,7 @@ needed at run time.
 - **refiner_2x**, **light_decoder** (LightVAE or the full Wan 2.2 decoder), **attention** (ComfyUI's selection,
   SageAttention, PyTorch or comfy-kitchen INT8), **audio_start_seconds** / **duration_seconds**, **mouth_enhancement**.
 
-## Files (all on huggingface.co/MonsterMMORPG/Wan_GGUF)
+## Files (on huggingface.co/MonsterMMORPG/Wan_GGUF unless named)
 
 | File | Folder | Size |
 |---|---|---|
@@ -37,6 +37,7 @@ needed at run time.
 | `Vidu_S3_Wav2Vec2_Base_960h_FP32.safetensors` | audio_encoders | 378 MB |
 | `Vidu_S3_LightVAE_Decoder.safetensors` | vae | 140 MB |
 | `wan2.2_vae.safetensors` | vae/Wan | 1.41 GB |
+| `qwen3.5_9b_int8_convrot.safetensors` (Comfy-Org/MOSS-Image, the prompt writer) | text_encoders | 9.08 GB |
 
 ## Parity with the official inference
 

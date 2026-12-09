@@ -304,8 +304,8 @@ class SEIdeogram46Snapback:
             "blur": ("FLOAT", {"default": 8.0, "min": 0.0, "max": 64.0, "step": 0.5, "advanced": True}),
             "feather": ("FLOAT", {"default": 60.0, "min": 0.0, "max": 512.0, "step": 1.0, "advanced": True}),
             "shade_match": ("BOOLEAN", {"default": True, "advanced": True}),
-            "match_original_size": ("BOOLEAN", {"default": True, "label_on": "IMAGE 1'S EXACT SIZE", "label_off": "THE GENERATED SIZE",
-                                                "tooltip": "Edits made at image 1's shape come back at its exact pixel size, as Ideogram's pipeline returns them."}),
+            "match_original_size": ("BOOLEAN", {"default": True, "label_on": "IMAGE 1'S SIZE", "label_off": "THE GENERATED SIZE",
+                                                "tooltip": "Edits made at image 1's shape come back at its exact pixel size, as Ideogram's pipeline returns them. An image 1 smaller than the generated size is enlarged to it instead, so a small photo still gets the full output size."}),
         }, "optional": {
             "mask": ("MASK", {"tooltip": "Inpaint and outpaint: only the masked area takes the edit; everything else is copied back from image 1."}),
         }}
@@ -323,7 +323,9 @@ class SEIdeogram46Snapback:
                 print("[SEIdeogram46Snapback] skipped: the result has another shape than image 1", flush=True)
             return (images,)
         generated = images.shape[1:3]
-        if enabled or match_original_size:
+        if image1.shape[1] * image1.shape[2] < images.shape[1] * images.shape[2]:  # a small image 1 is enlarged to the generated size
+            image1 = resize_image(image1, images.shape[2], images.shape[1])
+        elif enabled or match_original_size:
             images = resize_image(images, image1.shape[2], image1.shape[1])
         if enabled:
             from comfy_extras.nodes_ideogram4 import Ideogram46Snapback

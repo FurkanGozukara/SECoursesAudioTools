@@ -193,6 +193,10 @@ class NodeTests(unittest.TestCase):
             out = node.restore(result, image(128, 64), False)[0]
             self.assertEqual(tuple(out.shape), (1, 64, 128, 3))
             self.assertEqual(len(calls), 2)
+            out = node.restore(result, image(16, 8, 0.7), True)[0]  # a small image 1 is enlarged: the generated size stays
+            self.assertEqual(calls[-1][:2], ((1, 32, 64, 3), (1, 32, 64, 3)))
+            self.assertEqual(tuple(out.shape), (1, 32, 64, 3))
+            self.assertIs(node.restore(result, image(16, 8), False)[0], result)
 
     def test_canvas_pads_scales_and_merges_the_mask(self):
         photo = image(3000, 2000)

@@ -930,6 +930,11 @@ from .ideogram46_nodes import (
 )
 NODE_CLASS_MAPPINGS.update(IDEOGRAM46_NODE_CLASS_MAPPINGS)
 NODE_DISPLAY_NAME_MAPPINGS.update(IDEOGRAM46_NODE_DISPLAY_NAME_MAPPINGS)
+try:
+    from .ideogram46_nodes import install_example_image as _install_ideogram46_example_image
+    _install_ideogram46_example_image()
+except Exception as error:  # a read-only input folder must not stop the node pack from loading
+    print(f"[SECoursesAudioTools] Ideogram 4.6 example photo not copied to the input folder: {error}", flush=True)
 
 WEB_DIRECTORY = "./web"
 

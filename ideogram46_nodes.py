@@ -12,7 +12,9 @@ was trained on (caption_verifier.py).
 import inspect
 import json
 import math
+import os
 import re
+import shutil
 import sys
 
 import torch
@@ -415,6 +417,24 @@ class SEIdeogram46Canvas:
         check_size(canvas.shape[2], canvas.shape[1])
         print(f"[SEIdeogram46Canvas] photo {width}x{height}, canvas {canvas.shape[2]}x{canvas.shape[1]}, area to change {area.mean().item():.0%}", flush=True)
         return (canvas, area, image, canvas.shape[2], canvas.shape[1])
+
+
+# The inpaint and outpaint preset's default photo, so the preset opens on a real photo: Pexels photo 538507 by eberhard
+# grossgasteiger (https://www.pexels.com/photo/lake-near-mountain-covered-in-trees-538507/), retrieved 2026-12-09,
+# resized to 1728x1152. The ComfyUI installer copies nothing into ComfyUI/input, so the node pack does it at load.
+EXAMPLE_IMAGE = "ideogram46_example_lake.jpg"
+
+
+def install_example_image(input_dir=None):
+    """Copy the example photo into ComfyUI's input folder when it is missing; a file already there is never replaced."""
+    if input_dir is None:
+        import folder_paths
+        input_dir = folder_paths.get_input_directory()
+    target = os.path.join(input_dir, EXAMPLE_IMAGE)
+    if not os.path.exists(target):
+        os.makedirs(input_dir, exist_ok=True)
+        shutil.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", EXAMPLE_IMAGE), target)
+    return target
 
 
 NODE_CLASS_MAPPINGS = {cls.__name__: cls for cls in (SEIdeogram46Prompt, SEIdeogram46Encode, SEIdeogram46Snapback, SEIdeogram46SwarmInputs, SEIdeogram46Canvas)}

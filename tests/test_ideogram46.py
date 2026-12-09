@@ -5,6 +5,7 @@ python -m pytest -q custom_nodes/SECoursesAudioTools/tests/test_ideogram46.py -p
 import importlib
 import json
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -249,6 +250,23 @@ class NodeTests(unittest.TestCase):
         self.assertTrue(torch.equal(old, ideo._native_ideogram4_sigmas(12, 1024, 1024, 0.5, 1.75, 0.5)))
         new = nodes_ideogram4.ideogram4_sigmas(12, 1024, 1024, 1.25, 2.25, alpha=0.25)
         self.assertTrue(torch.equal(new, ideo._native_ideogram4_sigmas(12, 1024, 1024, 1.25, 2.25, 0.25)))
+
+
+class ExampleImageTests(unittest.TestCase):
+    def test_example_photo_copied_once_and_never_replaced(self):
+        asset = Path(ideo.__file__).resolve().parent / "assets" / ideo.EXAMPLE_IMAGE
+        self.assertTrue(asset.is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            input_dir = Path(tmp) / "input"  # missing: the copy creates it
+            stub = types.ModuleType("folder_paths")
+            stub.get_input_directory = lambda: str(input_dir)
+            with patch.dict(sys.modules, {"folder_paths": stub}):
+                target = Path(ideo.install_example_image())
+            self.assertEqual(target, input_dir / ideo.EXAMPLE_IMAGE)
+            self.assertEqual(target.read_bytes(), asset.read_bytes())
+            target.write_bytes(b"the user's own file")
+            ideo.install_example_image(str(input_dir))
+            self.assertEqual(target.read_bytes(), b"the user's own file")
 
 
 if __name__ == "__main__":

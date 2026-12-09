@@ -20,6 +20,12 @@ const PROFILES = {
         empty: "Optional images to edit: add, drop or paste up to 16. Leave empty for text to image.",
         counter: count => `${count} / 16 images (empty = text to image)`,
     },
+    // Ideogram 4.6: SEIdeogram46Prompt + SEIdeogram46Encode; web/ideogram46.js keeps the reference-token / result-size readout
+    ideogram46_images: {
+        hint: "Add, paste, remove or reorder images. Empty gallery = text to image. With images, image 1 is the one edited; name the others as image 2, image 3 (or @image2) in the instruction.",
+        empty: "Optional images to edit: add, drop or paste. Leave empty for text to image.",
+        counter: (count, videos, node) => node?.__ideogram46Readout ?? `${count} image${count === 1 ? "" : "s"} (empty = text to image)`,
+    },
     // LongCat Avatar 1.6: SELongCatAvatarInputs (prompt box + optional identity photo + folder batches)
     longcat_avatar: {
         hint: "Optional: add the person's photo here (@image1) instead of 2. OPTIONAL IMAGE. + Prompt makes one video per prompt. A folder batch pairs name.txt with name.png/jpg and name.wav/mp3.",
@@ -57,7 +63,7 @@ function configureGallery(node) {
         ui.render = () => {
             render();
             const count = ui.state.images.length;
-            ui.counter.textContent = profile.counter ? profile.counter(count, ui.state.videos?.length ?? 0) : `${count} image${count === 1 ? "" : "s"} to edit (up to 4 recommended)`;
+            ui.counter.textContent = profile.counter ? profile.counter(count, ui.state.videos?.length ?? 0, node) : `${count} image${count === 1 ? "" : "s"} to edit (up to 4 recommended)`;
             ui.soundtrackHint.style.setProperty("display", "none", "important");
         };
     }

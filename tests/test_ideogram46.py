@@ -205,6 +205,15 @@ class NodeTests(unittest.TestCase):
         self.assertEqual(area[0, 0, 0].item(), 1.0)                    # new border
         self.assertEqual(area[0, 100, 300].item(), 1.0)                # painted area
         self.assertEqual(area[0, 1500, 2000].item(), 0.0)              # kept
+        self.assertAlmostEqual(ideo.SEIdeogram46Canvas().build(image(3000, 2000, 0.1), 4.0, 128, 0, 128, 64)[0][0, 10, 0, 0].item(), 0.1, places=4)  # borders repeat the edge
+        dark = image(3000, 2000, 0.1)
+        _, _, cleared, _, _ = ideo.SEIdeogram46Canvas().build(dark, 4.0, 0, 0, 0, 0, painted)
+        self.assertAlmostEqual(cleared[0, 100, 300, 0].item(), 0.5, places=4)  # painted area cleared to gray
+        self.assertAlmostEqual(cleared[0, 1500, 2000, 0].item(), 0.1, places=4)
+        dark_canvas = ideo.SEIdeogram46Canvas().build(dark, 4.0, 0, 0, 0, 0, painted)[0]
+        self.assertAlmostEqual(dark_canvas[0, 100, 300, 0].item(), 0.1, places=4)  # the VAE start keeps the photo
+        _, _, kept, _, _ = ideo.SEIdeogram46Canvas().build(dark, 4.0, 0, 0, 0, 0, painted, clear_painted_area=False)
+        self.assertAlmostEqual(kept[0, 100, 300, 0].item(), 0.1, places=4)
         _, empty, _, _, _ = ideo.SEIdeogram46Canvas().build(photo, 4.0, 0, 0, 0, 0, torch.zeros(1, 64, 64))
         self.assertEqual(empty.max().item(), 0.0)
 

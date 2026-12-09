@@ -298,13 +298,13 @@ class SEIdeogram46Snapback:
         return {"required": {
             "images": ("IMAGE",),
             "image1": ("IMAGE", {"tooltip": "Image 1 from Ideogram 4.6 Encode (the image being edited)."}),
-            "enabled": ("BOOLEAN", {"default": True, "label_on": "SNAPBACK: ON - keep unchanged pixels", "label_off": "SNAPBACK: OFF - the model's full result",
+            "enabled": ("BOOLEAN", {"default": True, "label_on": "ON - keep unchanged pixels", "label_off": "OFF - the model's full result",
                                     "tooltip": "Ideogram's snapback: pixels the edit did not change are copied back from image 1, so faces, text and background stay exactly as they were. Best for local edits of one image; turn it off for restyles, multi-image compositions and results with another shape than image 1. Text to image is never changed."}),
             "change_threshold": ("FLOAT", {"default": 15.0, "min": 0.0, "max": 255.0, "step": 0.5, "advanced": True}),
             "blur": ("FLOAT", {"default": 8.0, "min": 0.0, "max": 64.0, "step": 0.5, "advanced": True}),
             "feather": ("FLOAT", {"default": 60.0, "min": 0.0, "max": 512.0, "step": 1.0, "advanced": True}),
             "shade_match": ("BOOLEAN", {"default": True, "advanced": True}),
-            "match_original_size": ("BOOLEAN", {"default": True, "label_on": "RESULT AT IMAGE 1'S EXACT SIZE", "label_off": "RESULT AT THE GENERATED SIZE",
+            "match_original_size": ("BOOLEAN", {"default": True, "label_on": "IMAGE 1'S EXACT SIZE", "label_off": "THE GENERATED SIZE",
                                                 "tooltip": "Edits made at image 1's shape come back at its exact pixel size, as Ideogram's pipeline returns them."}),
         }, "optional": {
             "mask": ("MASK", {"tooltip": "Inpaint and outpaint: only the masked area takes the edit; everything else is copied back from image 1."}),
@@ -378,6 +378,8 @@ class SEIdeogram46Canvas:
             "left": ("INT", side), "top": ("INT", side), "right": ("INT", side), "bottom": ("INT", side),
         }, "optional": {
             "mask": ("MASK", {"tooltip": "The painted area to change (inpaint). The new borders are always added to it."}),
+            "clear_painted_area": ("BOOLEAN", {"default": True, "label_on": "CLEAR - remove or replace", "label_off": "KEEP - edit what is there",
+                                               "tooltip": "Clear: the painted area is gray in image 1, so the model fills it from the instruction (remove or replace objects). Keep: the model sees what is there and changes it (colors, materials)."}),
         }}
 
     RETURN_TYPES = ("IMAGE", "MASK", "IMAGE", "INT", "INT")
@@ -388,17 +390,20 @@ class SEIdeogram46Canvas:
                    "(outpaint) and the area to change = painted mask + new borders. Feed canvas to VAE Encode + Set Latent Noise Mask and "
                    "to the snapback, image as image 1, width and height to Ideogram 4.6 Gallery Encode (Exact).")
 
-    def build(self, image, megapixels, left, top, right, bottom, mask=None):
+    def build(self, image, megapixels, left, top, right, bottom, mask=None, clear_painted_area=True):
         image = image[:1, :, :, :3]
         height, width = image.shape[1:3]
         width, height = fit_area(width, height, megapixels * 1e6, TOKEN_SIDE)
         image = resize_image(image, width, height)
-        canvas = torch.full((1, height + top + bottom, width + left + right, 3), 0.5, dtype=image.dtype)
-        canvas[:, top:top + height, left:left + width] = image
+        # The area to change starts from noise; edge-repeated borders and the photo under the mask keep the VAE encode of the
+        # kept pixels free of the bright line a hard gray edge leaves.
+        canvas = torch.nn.functional.pad(image.movedim(-1, 1), (left, right, top, bottom), mode="replicate").movedim(1, -1)
         area = torch.ones(canvas.shape[:3])
         inner = torch.zeros(1, height, width)
         if mask is not None and mask.any():  # Load Image gives an empty mask when nothing is painted
             inner = comfy.utils.common_upscale(mask.reshape(-1, 1, *mask.shape[-2:])[:1].float(), width, height, "bilinear", "disabled")[:, 0].clamp(0, 1)
+            if clear_painted_area:  # image 1, what the model and the magic prompt see, shows a gray hole to fill
+                image = torch.lerp(image, torch.full_like(image, 0.5), inner.unsqueeze(-1).to(image))
         area[:, top:top + height, left:left + width] = inner
         check_size(canvas.shape[2], canvas.shape[1])
         print(f"[SEIdeogram46Canvas] photo {width}x{height}, canvas {canvas.shape[2]}x{canvas.shape[1]}, area to change {area.mean().item():.0%}", flush=True)

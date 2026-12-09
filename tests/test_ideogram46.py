@@ -202,10 +202,13 @@ class NodeTests(unittest.TestCase):
         photo = image(3000, 2000)
         painted = torch.zeros(1, 2000, 3000)
         painted[:, :1000, :1500] = 1.0
-        canvas, area, scaled, width, height = ideo.SEIdeogram46Canvas().build(photo, 4.0, 128, 0, 128, 64, painted)
-        self.assertEqual((scaled.shape[2], scaled.shape[1]), (2464, 1632))  # 4 MP on the 32 px grid
-        self.assertEqual((width, height), (2464 + 256, 1632 + 64))
+        canvas, area, first, width, height = ideo.SEIdeogram46Canvas().build(photo, 4.0, 128, 0, 128, 64, painted)
+        self.assertEqual((width, height), (2464 + 256, 1632 + 64))  # the photo at 4 MP on the 32 px grid + borders
         self.assertEqual(tuple(canvas.shape), (1, height, width, 3))
+        self.assertEqual(tuple(first.shape), (1, height, width, 3))   # image 1 has the canvas shape
+        dim = ideo.SEIdeogram46Canvas().build(image(3000, 2000, 0.1), 4.0, 128, 0, 128, 64)[2]
+        self.assertAlmostEqual(dim[0, 10, 0, 0].item(), 0.5, places=4)      # gray border in image 1
+        self.assertAlmostEqual(dim[0, 800, 1300, 0].item(), 0.1, places=4)  # the photo in its place
         self.assertEqual(area[0, 0, 0].item(), 1.0)                    # new border
         self.assertEqual(area[0, 100, 300].item(), 1.0)                # painted area
         self.assertEqual(area[0, 1500, 2000].item(), 0.0)              # kept
@@ -218,8 +221,10 @@ class NodeTests(unittest.TestCase):
         self.assertAlmostEqual(dark_canvas[0, 100, 300, 0].item(), 0.1, places=4)  # the VAE start keeps the photo
         _, _, kept, _, _ = ideo.SEIdeogram46Canvas().build(dark, 4.0, 0, 0, 0, 0, painted, clear_painted_area=False)
         self.assertAlmostEqual(kept[0, 100, 300, 0].item(), 0.1, places=4)
-        _, empty, _, _, _ = ideo.SEIdeogram46Canvas().build(photo, 4.0, 0, 0, 0, 0, torch.zeros(1, 64, 64))
-        self.assertEqual(empty.max().item(), 0.0)
+        with self.assertRaisesRegex(ValueError, "Nothing to change"):  # no painted area and no borders: refused before any sampling
+            ideo.SEIdeogram46Canvas().build(photo, 4.0, 0, 0, 0, 0, torch.zeros(1, 64, 64))
+        with self.assertRaisesRegex(ValueError, "Nothing to change"):
+            ideo.SEIdeogram46Canvas().build(photo, 4.0, 0, 0, 0, 0)
 
     def test_snapback_mask_and_inputs_image(self):
         calls = []

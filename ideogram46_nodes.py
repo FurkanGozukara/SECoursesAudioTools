@@ -373,7 +373,8 @@ class SEIdeogram46SwarmInputs:
 class SEIdeogram46Canvas:
     @classmethod
     def INPUT_TYPES(cls):
-        side = {"default": 0, "min": 0, "max": 4096, "step": TOKEN_SIDE}
+        side = {"default": 0, "min": 0, "max": 4096, "step": TOKEN_SIDE,
+                "tooltip": "Pixels to add on this side (outpaint). Up to about half the photo's width or height joins seamlessly; extend wider panoramas in two runs."}
         return {"required": {
             "image": ("IMAGE", {"tooltip": "The photo to inpaint or outpaint. Paint the area to change with right-click > Open in MaskEditor on the Load Image node."}),
             "megapixels": ("FLOAT", {"default": 4.0, "min": 0.25, "max": 16.0, "step": 0.25, "tooltip": "The photo is scaled to this size before the new borders are added."}),
@@ -390,9 +391,11 @@ class SEIdeogram46Canvas:
     CATEGORY = "SECourses/Ideogram 4.6"
     DESCRIPTION = ("Inpaint and outpaint canvas: the photo at the chosen megapixels on Ideogram's 32 px grid, new borders added on each side "
                    "(outpaint) and the area to change = painted mask + new borders. Feed canvas to VAE Encode + Set Latent Noise Mask and "
-                   "to the snapback, image as image 1, width and height to Ideogram 4.6 Gallery Encode (Exact).")
+                   "to the snapback, image (the canvas with gray where the model fills) as image 1, width and height to Ideogram 4.6 Gallery Encode (Exact).")
 
     def build(self, image, megapixels, left, top, right, bottom, mask=None, clear_painted_area=True):
+        if not (left or top or right or bottom) and (mask is None or not mask.any()):
+            raise ValueError("Nothing to change: paint the area in the photo (right-click Load Image, Open in MaskEditor) or set borders to add.")
         image = image[:1, :, :, :3]
         height, width = image.shape[1:3]
         width, height = fit_area(width, height, megapixels * 1e6, TOKEN_SIDE)
@@ -407,6 +410,8 @@ class SEIdeogram46Canvas:
             if clear_painted_area:  # image 1, what the model and the magic prompt see, shows a gray hole to fill
                 image = torch.lerp(image, torch.full_like(image, 0.5), inner.unsqueeze(-1).to(image))
         area[:, top:top + height, left:left + width] = inner
+        # Image 1 has the canvas shape with gray borders, so the model sees where the photo sits and continues it at the edges.
+        image = torch.nn.functional.pad(image.movedim(-1, 1), (left, right, top, bottom), value=0.5).movedim(1, -1)
         check_size(canvas.shape[2], canvas.shape[1])
         print(f"[SEIdeogram46Canvas] photo {width}x{height}, canvas {canvas.shape[2]}x{canvas.shape[1]}, area to change {area.mean().item():.0%}", flush=True)
         return (canvas, area, image, canvas.shape[2], canvas.shape[1])

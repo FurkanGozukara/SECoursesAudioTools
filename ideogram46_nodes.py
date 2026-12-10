@@ -202,8 +202,9 @@ def prepare_prompt(text, seed=0, image_count=0):
 # 128/255 are 0.002 away), so text to image, gallery edits and SwarmUI edits never match. When the magic prompt's caption
 # leaves the gray area out, Ideogram copies the gray (a driftwood removal: seeds 1 and 777 about 89 % gray without it, filled with it).
 # New borders (a whole edge column or row of gray) get no sentence: there it traded gray for repeated scenery at the joins.
-BLANK_FILL = ("Image 1 has plain gray areas that must be filled: fill every gray area completely with a seamless continuation "
-              "of the photo around it, and keep the rest of the photo in the same place and at the same size.")
+# The instruction decides what goes there; the sentence only forbids leaving gray. A sentence asking to continue the photo
+# made the magic prompt drop added objects (a rowboat: 2 of 8 seeds kept it; with this sentence 8 of 8).
+BLANK_FILL = "Image 1 shows a plain gray area: create exactly what the instruction asks there, and fill the whole gray area so nothing gray remains."
 BLANK_MIN_SHARE = 0.005
 
 

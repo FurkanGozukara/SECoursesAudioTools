@@ -443,7 +443,7 @@ class SEIdeogram46Canvas:
 # pack copies them there at load.
 # secourses_example_inpaint_outpaint.jpg: Pexels photo 12365967 by eberhard grossgasteiger
 # (https://www.pexels.com/photo/brown-wooden-house-near-lake-and-mountains-12365967/), retrieved 2026-12-10, resized to 1762x1174.
-# The other secourses_example_*.jpg files are our own Ideogram 4.6 generations (December 10, 2026).
+# The other secourses_example_*.jpg files are our own Ideogram 4.6 generations (December 10, 2026). Each passed an artistic review before shipping.
 EXAMPLES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "examples")
 
 

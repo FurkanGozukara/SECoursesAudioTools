@@ -396,7 +396,7 @@ class SEIdeogram46Canvas:
     @classmethod
     def INPUT_TYPES(cls):
         side = {"default": 0, "min": 0, "max": 4096, "step": TOKEN_SIDE,
-                "tooltip": "Pixels to add on this side (outpaint). Up to about half the photo's width or height joins seamlessly; extend wider panoramas in two runs."}
+                "tooltip": "Pixels to add on this side (outpaint). Smaller borders join best; if a join shows a seam or the borders stay gray, run again with another seed. Extend wider panoramas in two runs."}
         return {"required": {
             "image": ("IMAGE", {"tooltip": "The photo to inpaint or outpaint. Paint the area to change with right-click > Open in MaskEditor on the Load Image node."}),
             "megapixels": ("FLOAT", {"default": 4.0, "min": 0.25, "max": 16.0, "step": 0.25, "tooltip": "The photo is scaled to this size before the new borders are added."}),

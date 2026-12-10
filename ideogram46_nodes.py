@@ -198,6 +198,22 @@ def prepare_prompt(text, seed=0, image_count=0):
     return text, False
 
 
+# The Canvas leaves the painted area to fill exactly 0.5 gray in image 1; a photo decoded from 8 bits never is (127/255 and
+# 128/255 are 0.002 away), so text to image, gallery edits and SwarmUI edits never match. When the magic prompt's caption
+# leaves the gray area out, Ideogram copies the gray (a driftwood removal: seeds 1 and 777 about 89 % gray without it, filled with it).
+# New borders (a whole edge column or row of gray) get no sentence: there it traded gray for repeated scenery at the joins.
+BLANK_FILL = ("Image 1 has plain gray areas that must be filled: fill every gray area completely with a seamless continuation "
+              "of the photo around it, and keep the rest of the photo in the same place and at the same size.")
+BLANK_MIN_SHARE = 0.005
+
+
+def painted_blank(image):
+    """True when image 1 is a Canvas inpaint: its blank gray covers at least BLANK_MIN_SHARE and no new border is added."""
+    blank = ((image[0, :, :, :3].float() - 0.5).abs() < 1e-3).all(-1)
+    borders = bool(blank[:, 0].all() or blank[:, -1].all() or blank[0].all() or blank[-1].all())
+    return not borders and blank.float().mean().item() >= BLANK_MIN_SHARE
+
+
 def resize_image(image, width, height):
     if image.shape[2] == width and image.shape[1] == height:
         return image
@@ -244,6 +260,9 @@ class SEIdeogram46Prompt:
             if magic_clip is None:
                 raise ValueError("The magic prompt is On but no magic prompt model is connected.")
             sizes = {} if images else {"width": int(width), "height": int(height)}
+            if images and painted_blank(images[0]):
+                prompt = f"{prompt} {BLANK_FILL}"
+                print(f"[SEIdeogram46Prompt] image 1 has a painted gray area to fill: added to the instruction: {BLANK_FILL!r}", flush=True)
             prompt = Ideogram46MagicPrompt.execute(magic_clip, prompt, seed, max_length=int(max_length),
                                                    images={f"image{i + 1}": image for i, image in enumerate(images)} or None, **sizes).args[0]
         elif magic_prompt == MAGIC_MODES[0]:
@@ -419,22 +438,26 @@ class SEIdeogram46Canvas:
         return (canvas, area, image, canvas.shape[2], canvas.shape[1])
 
 
-# The inpaint and outpaint preset's default photo, so the preset opens on a real photo: Pexels photo 538507 by eberhard
-# grossgasteiger (https://www.pexels.com/photo/lake-near-mountain-covered-in-trees-538507/), retrieved 2026-12-09,
-# resized to 1728x1152. The ComfyUI installer copies nothing into ComfyUI/input, so the node pack does it at load.
-EXAMPLE_IMAGE = "ideogram46_example_lake.jpg"
+# The presets' default photos ship in assets/examples: the ComfyUI installer copies nothing into ComfyUI/input, so the node
+# pack copies them there at load.
+EXAMPLES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "examples")
 
 
-def install_example_image(input_dir=None):
-    """Copy the example photo into ComfyUI's input folder when it is missing; a file already there is never replaced."""
+def install_example_images(input_dir=None, examples_dir=EXAMPLES_DIR):
+    """Copy every example photo into ComfyUI's input folder when it is missing; a file already there is never replaced."""
+    if not os.path.isdir(examples_dir):
+        return []
     if input_dir is None:
         import folder_paths
         input_dir = folder_paths.get_input_directory()
-    target = os.path.join(input_dir, EXAMPLE_IMAGE)
-    if not os.path.exists(target):
-        os.makedirs(input_dir, exist_ok=True)
-        shutil.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", EXAMPLE_IMAGE), target)
-    return target
+    copied = []
+    for name in sorted(os.listdir(examples_dir)):
+        source, target = os.path.join(examples_dir, name), os.path.join(input_dir, name)
+        if os.path.isfile(source) and not os.path.exists(target):
+            os.makedirs(input_dir, exist_ok=True)
+            shutil.copyfile(source, target)
+            copied.append(target)
+    return copied
 
 
 NODE_CLASS_MAPPINGS = {cls.__name__: cls for cls in (SEIdeogram46Prompt, SEIdeogram46Encode, SEIdeogram46Snapback, SEIdeogram46SwarmInputs, SEIdeogram46Canvas)}

@@ -130,7 +130,7 @@ class NodeTests(unittest.TestCase):
 
         fake = types.ModuleType("comfy_extras.nodes_ideogram4")
         fake.Ideogram46MagicPrompt = Magic
-        with patch.dict(sys.modules, {"comfy_extras.nodes_ideogram4": fake}), patch.object(ideo, "gallery_images", return_value=[image(64, 48)]):
+        with patch.dict(sys.modules, {"comfy_extras.nodes_ideogram4": fake}), patch.object(ideo, "gallery_images", return_value=[image(64, 48, 0.3)]):
             ideo.SEIdeogram46Prompt().run({"prompt": "make @image1 snowy"}, ideo.MAGIC_MODES[0], 9, 2048, 2048, magic_clip=object())
         with patch.dict(sys.modules, {"comfy_extras.nodes_ideogram4": fake}), patch.object(ideo, "gallery_images", return_value=[]):
             ideo.SEIdeogram46Prompt().run({"prompt": "a cat"}, ideo.MAGIC_MODES[0], 9, 2048, 1152, magic_clip=object())
@@ -139,6 +139,38 @@ class NodeTests(unittest.TestCase):
         self.assertNotIn("width", calls[0][2])
         self.assertEqual((calls[1][2]["width"], calls[1][2]["height"], calls[1][2]["images"]), (2048, 1152, None))
         self.assertEqual(calls[1][2]["max_length"], 8192)
+
+    def test_magic_prompt_told_to_fill_the_painted_gray(self):
+        calls = []
+
+        class Magic:
+            @classmethod
+            def execute(cls, clip, prompt, seed, **kwargs):
+                calls.append(prompt)
+                return types.SimpleNamespace(args=('{"instruction_caption":{}}',))
+
+        canvas = ideo.SEIdeogram46Canvas()
+        photo = image(300, 200, 0.3)
+        painted = torch.zeros(1, 200, 300)
+        painted[:, 50:100, 50:150] = 1.0
+        with_hole = canvas.build(photo, 0.25, 0, 0, 0, 0, painted)[2]
+        with_borders = canvas.build(photo, 0.25, 64, 0, 64, 0)[2]
+        hole_and_borders = canvas.build(photo, 0.25, 64, 0, 0, 0, painted)[2]
+        backdrop = image(300, 200, 128 / 255)  # a photo's flat gray backdrop is never the Canvas's 0.5
+        fake = types.ModuleType("comfy_extras.nodes_ideogram4")
+        fake.Ideogram46MagicPrompt = Magic
+        node, (on, off) = ideo.SEIdeogram46Prompt(), ideo.MAGIC_MODES
+        with patch.dict(sys.modules, {"comfy_extras.nodes_ideogram4": fake}):
+            for first in (with_hole, with_borders, hole_and_borders, backdrop, photo):
+                with patch.object(ideo, "gallery_images", return_value=[first, image(64, 64, 0.5)]):
+                    node.run({"prompt": "Remove the log"}, on, 1, 1024, 1024, magic_clip=object())
+            with patch.object(ideo, "gallery_images", return_value=[]):
+                node.run({"prompt": "a cat"}, on, 1, 1024, 1024, magic_clip=object())
+            with patch.object(ideo, "gallery_images", return_value=[with_hole]):
+                self.assertEqual(node.run({"prompt": "Remove the log"}, off, 1, 1024, 1024)[1], "Remove the log")
+                self.assertEqual(node.run({"prompt": '{"high_level_description": "x"}'}, on, 1, 1024, 1024)[1], '{"high_level_description":"x"}')
+        filled = f"Remove the log {ideo.BLANK_FILL}"
+        self.assertEqual(calls, [filled] + ["Remove the log"] * 4 + ["a cat"])  # new borders get no sentence
 
     def test_encode_outputs_sizes_references_and_latent(self):
         class Clip:
@@ -253,20 +285,26 @@ class NodeTests(unittest.TestCase):
 
 
 class ExampleImageTests(unittest.TestCase):
-    def test_example_photo_copied_once_and_never_replaced(self):
-        asset = Path(ideo.__file__).resolve().parent / "assets" / ideo.EXAMPLE_IMAGE
-        self.assertTrue(asset.is_file())
+    def test_example_photos_copied_once_and_never_replaced(self):
+        self.assertEqual(Path(ideo.EXAMPLES_DIR), Path(ideo.__file__).resolve().parent / "assets" / "examples")
         with tempfile.TemporaryDirectory() as tmp:
+            examples = Path(tmp) / "examples"
+            examples.mkdir()
+            (examples / "a.jpg").write_bytes(b"photo a")
+            (examples / "b.png").write_bytes(b"photo b")
+            (examples / "sub").mkdir()  # folders are not copied
             input_dir = Path(tmp) / "input"  # missing: the copy creates it
             stub = types.ModuleType("folder_paths")
             stub.get_input_directory = lambda: str(input_dir)
             with patch.dict(sys.modules, {"folder_paths": stub}):
-                target = Path(ideo.install_example_image())
-            self.assertEqual(target, input_dir / ideo.EXAMPLE_IMAGE)
-            self.assertEqual(target.read_bytes(), asset.read_bytes())
-            target.write_bytes(b"the user's own file")
-            ideo.install_example_image(str(input_dir))
-            self.assertEqual(target.read_bytes(), b"the user's own file")
+                copied = ideo.install_example_images(examples_dir=str(examples))
+            self.assertEqual(copied, [str(input_dir / "a.jpg"), str(input_dir / "b.png")])
+            self.assertEqual((input_dir / "b.png").read_bytes(), b"photo b")
+            (input_dir / "a.jpg").write_bytes(b"the user's own file")
+            self.assertEqual(ideo.install_example_images(str(input_dir), str(examples)), [])
+            self.assertEqual((input_dir / "a.jpg").read_bytes(), b"the user's own file")
+            self.assertFalse((input_dir / "sub").exists())
+            self.assertEqual(ideo.install_example_images(str(input_dir), str(Path(tmp) / "none")), [])  # no examples folder
 
 
 if __name__ == "__main__":

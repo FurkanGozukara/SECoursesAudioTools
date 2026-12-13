@@ -77,11 +77,21 @@ def io_dir():
 
 
 def prune_io(max_age_hours=24):
-    """Remove this node's own render folders (`YYYYMMDD_<10 hex>` under io_dir()) older than `max_age_hours`."""
+    """Remove this node's own render folders (`YYYYMMDD_<10 hex>` under io_dir()) older than `max_age_hours`.
+
+    Several ComfyUI services can share one io_dir() and prune at the same moment: a folder another service removes between the
+    scan and its stat is skipped, never an error (five services on one host, December 13, 2026: four renders failed with
+    FileNotFoundError from entry.stat())."""
     import re
     cutoff = time.time() - max_age_hours * 3600
     for entry in os.scandir(io_dir()):
-        if entry.is_dir(follow_symlinks=False) and re.fullmatch(r"\d{8}_[0-9a-f]{10}", entry.name) and entry.stat().st_mtime < cutoff:
+        if not (entry.is_dir(follow_symlinks=False) and re.fullmatch(r"\d{8}_[0-9a-f]{10}", entry.name)):
+            continue
+        try:
+            stale = entry.stat().st_mtime < cutoff
+        except FileNotFoundError:
+            continue
+        if stale:
             shutil.rmtree(entry.path, ignore_errors=True)
 
 

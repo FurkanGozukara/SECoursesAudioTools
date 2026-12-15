@@ -82,6 +82,11 @@ workflow), the server is stopped first.
   reference gallery entries, reference images, guide videos (several keep `<Video 1>`, `<Video 2>`; with forced audio a guide's
   soundtrack is muxed in only when there is one guide video, otherwise the audio goes in as its own reference), a LORA_STACK and
   extra LoRA lines (`file:strength[:fold|branch|ref]`).
+- Tela takes a reference video as the clip to render again: with one about as long as the output it repeats that video almost
+  as it is (34 dB PSNR to it), where ComfyUI builds the prompt's new scene from it (15 dB). Tela 0.4.7 and 0.5.21 behave alike
+  (CLI A/B on 2026-12-15: one and two videos, order swapped, 0.5 MP and shorter references). That suits the edit presets
+  (Face Swap, Relight, Genjutsu, Image or Video To Video); the References To Video presets' note tells users to keep the switch
+  off for a new scene made from reference videos, and SwarmUI (MiniMaxH3References 1.29.1) keeps reference videos on ComfyUI.
 - Continuing a batch from 5, 22, 39 or 56 previous frames uses Tela's `--extend ...:soft`: the frames and their audio
   condition frame 0 like ComfyUI's `MiniMaxH3AddGuide` (Tela's default hard lock takes audio only on 39 + 51k frame spans
   and never beside forced audio); 1 frame stays a first frame.

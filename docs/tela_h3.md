@@ -13,7 +13,9 @@ presets carry it behind two switches:
 Presets without the switch keep ComfyUI's engine because Tela has no equivalent for what they do: Audio Only, Background Replace,
 Genjutsu FastH3 and Masked Edit, Long Lip Synch and Streaming, RefMod Builder, Video Upscale, the KJNodes Empty Image preset
 (MiniMaxH3PromptWeight conditioning), the Pika H3 Flex presets (context and story windows) and the FastH3 Omni presets (Tela
-loads the FastH3 Omni checkpoint since 0.5.4, but these presets have not been given the switch yet).
+loads the FastH3 Omni checkpoint since 0.5.4, but in blind A/B tests on 2026-12-15 at two seeds Tela 0.5.21 rendered it
+clearly below ComfyUI: teeth, lip motion and skin texture; MiniMax H3 itself stayed close. Int8 or bf16 DiT, Spark or dense,
+f16 attention, SwiGLU quant off and a bf16 VAE decode gave the same result).
 
 ## What it needs
 
@@ -88,7 +90,8 @@ workflow), the server is stopped first.
   windows, so with `window_blend` auto the node passes `--window-blend pin` for them (also covers the windows Tela makes by
   itself when VRAM is short). Spark renders with 4 or fewer steps turn Tela's `--spark-reblock-reuse` off (Tela's advice: windowed few-step
   renders otherwise lose the subject; about 1% slower).
-- Output: VIDEO (Tela's MP4 at CRF 10, near-lossless, since the preset's slice and save nodes encode it again; Tela 0.4.5
+- Output: VIDEO (Tela's MP4 at CRF 10, near-lossless: nodes that cut or merge it encode it again, while the save node keeps
+  it as is, so a saved Tela video is about 5x the size of ComfyUI's own CRF 18 file; Tela 0.4.5
   removed the Video VAE's tile seams), the first frame (or every frame with `decode_frames`),
   AUDIO and a report line.
 

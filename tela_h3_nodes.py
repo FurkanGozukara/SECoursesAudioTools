@@ -34,6 +34,12 @@ NONE = "None"
 REF_PACK_TYPE = "SECOURSES_REF_PACK"
 OPTIONAL_IMAGE_TYPE = "SECOURSES_OPTIONAL_IMAGE"
 MAX_IMAGES, MAX_VIDEOS, MAX_AUDIOS = 9, 3, 3
+# Tela's flow-matching samplers; the multistep ones (res_multistep, dpmpp_*, er_sde) window only with window_blend pin
+SAMPLERS = ["euler", "lcm", "piflow", "res_2s", "res_multistep", "euler_ancestral", "er_sde", "dpmpp_2m", "dpmpp_2m_sde",
+            "dpmpp_3m_sde"]
+# samplers that carry a step history: Tela renders their windows only pinned (window_blend pin)
+HISTORY_SAMPLERS = {"res_multistep", "er_sde", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"}
+VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm")
 VRAM_CHOICES = ["auto (like ComfyUI)", "tela auto", "6gb", "8gb", "10gb", "12gb", "16gb", "20gb", "24gb", "32gb", "48gb"]
 
 
@@ -225,6 +231,26 @@ def mux_audio(video, wav, path):
     return path
 
 
+def split_continuation(value):
+    """(image, context frames, audio) of a continuation input: an IMAGE, or SECourses Batch Continuation Frame's
+    {'image', 'context_frames'[, 'audio']} (0: the image is a plain first frame; 1: the previous video's last frame;
+    5, 22, 39 or 56: that many final frames, with their soundtrack when 'audio' is set)."""
+    if isinstance(value, dict) and set(value).issubset({"image", "context_frames", "audio"}):
+        image = value.get("image")
+        return image, int(value.get("context_frames", 1 if image is not None else 0) or 0), value.get("audio")
+    return value, 1 if value is not None else 0, None
+
+
+def extend_arg(extend, audio_mode, work):
+    """Tela's --extend value for a multi-frame continuation: the context frames as an MP4 with their soundtrack, given at
+    frame 0 as keyframe conditioning (:soft) like ComfyUI's MiniMaxH3AddGuide, also beside a forced soundtrack. Tela's
+    default hard lock takes a clip's sound only on 39 + 51k frame spans and never with forced audio."""
+    sound = extend["audio"] if audio_mode != "none" else None
+    wav = write_wav(sound, os.path.join(work, "context_audio.wav")) if sound is not None else None
+    clip = encode_video(extend["frames"], FPS, os.path.join(work, "context.mp4"), wav, 0.0, audio_seconds(sound) or None)
+    return rt.relative(clip) + ":soft" + ("" if wav else ":no-audio")
+
+
 def core_ref_size(size, width, height, ref_image_size):
     """The size ComfyUI's MiniMaxH3ReferenceToVideo resizes a prepared reference image to (comfy_extras/nodes_minimax_h3)."""
     w, h = size
@@ -249,7 +275,8 @@ def genjutsu_loras(method, background):
 def pack_plan(pack, width, height, length, ref_image_size, prompt_override, continuation, last_frame, work, raw_without_refs=False,
               init_video=False):
     """The gallery pack as the native Auto adapter (SECoursesMiniMaxH3Auto) would use it: route, model prompt, refs (files
-    with sizes, in <Picture N> / <Video N> / <Audio N> order), first and last frame. Refuses what Tela cannot reproduce."""
+    with sizes, in <Picture N> / <Video N> / <Audio N> order), first and last frame, and a multi-frame continuation
+    ('extend': the context frames and their sound). Refuses what Tela cannot reproduce."""
     g = gallery()
     prompt = pack.get("prompt") or ""
     if prompt_override is not None and str(prompt_override).strip():
@@ -257,21 +284,26 @@ def pack_plan(pack, width, height, length, ref_image_size, prompt_override, cont
     if pack.get("refmods"):
         raise ValueError("RefMods (@refmod) are precomputed ComfyUI latents and cannot run on Tela. Turn off 'Use Tela H3 engine' "
                          "for this run or remove the RefMods.")
-    context = 1 if continuation is not None else 0
-    if isinstance(continuation, dict) and set(continuation).issubset({"image", "context_frames"}):
-        raw = continuation.get("context_frames", 1 if continuation.get("image") is not None else 0)
-        continuation = continuation.get("image")
-        context = 0 if int(raw or 0) == 0 else g._continuation_context_frame_count(raw)
+    continuation, context, context_audio = split_continuation(continuation)
+    if context > 1:
+        context = g._continuation_context_frame_count(context)
     if pack.get("init_image"):
         continuation = g._load_reference_image(g._resolve_reference_entry(pack["init_image"]), int(width), int(height))
         context = 0
+    extend = None
     if continuation is not None and context > 1:
-        raise ValueError(f"Continuing from {context} previous frames is a ComfyUI-only guide. Set the continuation to 1 frame "
-                         "or turn off 'Use Tela H3 engine'.")
+        # the Auto adapter anchors these frames (and their sound) at frame 0 with MiniMaxH3AddGuide instead of a first
+        # frame or a continuation picture; Tela's --extend locks them the same way
+        if last_frame is not None:
+            raise ValueError("The last frame cannot be combined with a multi-frame continuation context.")
+        if int(length) <= context:
+            raise ValueError(f"The generated video must be longer than its {context}-frame continuation context. Increase "
+                             "the duration or choose a shorter context.")
+        extend, continuation = {"frames": continuation, "audio": context_audio}, None
     has_refs = any(pack.get(kind) for kind in ("images", "videos", "audios"))
     if last_frame is not None and has_refs:
         raise ValueError("The last frame works with text or a first frame (FL2VA), not with image, video or audio references.")
-    plan = {"route": "fl2va", "refs": [], "first_frame": None, "last_frame": last_frame, "guide_video": False}
+    plan = {"route": "fl2va", "refs": [], "first_frame": None, "last_frame": last_frame, "guide_video": False, "extend": extend}
     if not has_refs and raw_without_refs and not pack.get("batch") and not init_video:
         # the presets' normal route (no references, no folder batch, no init video) sends the prompt as typed, with the
         # start image as the first frame (MiniMaxH3ImageToVideo's first_frame) and the end image as the last
@@ -288,9 +320,6 @@ def pack_plan(pack, width, height, length, ref_image_size, prompt_override, cont
     images, image_map = g.select_prompt_media_references(prompt, pack.get("images") or [], MAX_IMAGES, "image")
     videos, video_map = g.select_prompt_media_references(prompt, pack.get("videos") or [], MAX_VIDEOS, "video")
     audios, audio_map = g.select_prompt_media_references(prompt, pack.get("audios") or [], MAX_AUDIOS, "audio")
-    if len(videos) > 1:
-        raise ValueError("Tela takes one reference video (<Video 1>). Mention one @video in the prompt or turn off "
-                         "'Use Tela H3 engine' for this run.")
     fps = max(1.0, float(pack.get("video_fps", 24.0)))
     max_seconds = max(1.0, float(pack.get("max_seconds", 15.0)))
     refs = []
@@ -352,7 +381,7 @@ def image_pack_plan(pack, prompt, width, height, size_mode, work):
     if prompt is not None and str(prompt).strip():
         text = str(prompt)
     return {"route": "image", "prompt": text, "refs": refs, "first_frame": None, "last_frame": None, "guide_video": False,
-            "size": (width, height)}
+            "extend": None, "size": (width, height)}
 
 
 # ------------------------------------------------------------------------------------------------ the node
@@ -377,7 +406,7 @@ class SECoursesTelaH3:
             "checkpoint": (checkpoints, {"default": DEFAULT_CHECKPOINT, "tooltip": "FL2VA DiT (text, first frame, first + last frame, audio). INT8 checkpoints run INT8; INT4 ones W4A8."}),
             "speed_lora": (loras, {"default": DEFAULT_SPEED_LORA}),
             "speed_lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
-            "sampler": (["euler", "lcm", "piflow"], {"default": "euler"}),
+            "sampler": (SAMPLERS, {"default": "euler", "tooltip": "res_multistep, er_sde and the dpmpp samplers keep a step history: their windows (window_frames, or Tela's own when VRAM is short) render pinned."}),
             "sigmas": ("STRING", {"default": TURBO_4STEP_KNOTS, "tooltip": "FL2VA sigma schedule (Tela --knots), ending in 0.0. Empty: Tela's default."}),
             "shift": ("STRING", {"default": "6/3", "tooltip": "FL2VA video/audio flow shift."}),
             "cfg": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 20.0, "step": 0.1}),
@@ -487,12 +516,16 @@ class SECoursesTelaH3:
             refs = tela_refs_files(tela_refs, work)
             if guide_video is not None:
                 refs.append(video_path(guide_video, work))
-            first = first_frame if first_frame is not None else (continuation_frame if not isinstance(continuation_frame, dict)
-                                                                 else continuation_frame.get("image"))
+            first, context, context_audio = split_continuation(continuation_frame)
+            extend = None
+            if first_frame is not None:
+                first = first_frame
+            elif first is not None and context > 1:
+                extend, first = {"frames": first, "audio": context_audio}, None
             visual = [r for r in refs if not _is_audio(r)]
             plan = {"route": "ref2va" if visual and first is None else "fl2va", "prompt": prompt, "refs": refs,
-                    "first_frame": first, "last_frame": last_frame,
-                    "guide_video": any(split_ref(r)[0].lower().endswith((".mp4", ".mov", ".mkv", ".webm")) for r in refs)}
+                    "first_frame": first, "last_frame": last_frame, "extend": extend,
+                    "guide_video": any(split_ref(r)[0].lower().endswith(VIDEO_EXTENSIONS) for r in refs)}
         ref2va = plan["route"] == "ref2va"
         dit_name = ref2va_checkpoint if ref2va else checkpoint
         dit = rt.find_model("diffusion_models", dit_name)
@@ -516,10 +549,17 @@ class SECoursesTelaH3:
                      "--shift", (ref2va_shift if ref2va else shift) or "6/3"]
             if knots and knots.strip():
                 args += ["--knots", knots.replace(" ", "")]
+                # Tela 0.5.21: Spark's reused reblock order loses the subject from the 4th window on in few-step windowed
+                # renders (and Tela windows by itself when VRAM is short); off costs about 1% DiT time
+                if spark and len([k for k in knots.split(",") if k.strip()]) - 1 <= 4:
+                    args += ["--spark-reblock-reuse", "off"]
             if int(window_frames) > 0 and not image_mode:
                 args += ["--window-frames", str(int(window_frames)), "--window-overlap", str(int(window_overlap))]
-                if window_blend != "auto":
-                    args += ["--window-blend", window_blend]
+            # Tela's auto blend averages the windows of a render with a guide, which it refuses for samplers with a step
+            # history, also in the windows it makes by itself when VRAM is short
+            blend = "pin" if window_blend == "auto" and sampler in HISTORY_SAMPLERS else window_blend
+            if blend != "auto" and not image_mode:
+                args += ["--window-blend", blend]
         elif image_mode:
             # the official 2D VAE as the ComfyUI branch uses it (a path relative to the server's folder), or Tela's choice
             official = os.path.join(view, "vae", rt.IMAGE_VAES[1])
@@ -527,8 +567,7 @@ class SECoursesTelaH3:
         args += [a for a in (extra_server_args or "").split() if a]
 
         out = os.path.join(work, "tela.png" if image_mode else "tela.mp4")
-        body = {"prompt": plan["prompt"], "size": f"{width}x{height}", "frames": frames, "seed": int(seed) % (2 ** 64),
-                "out": rt.relative(out)}
+        body = {"prompt": plan["prompt"], "size": f"{width}x{height}", "frames": frames, "seed": int(seed) % (2 ** 64)}
         if not image_checkpoint:
             body["sampler"] = sampler
         if not image_mode:
@@ -548,10 +587,10 @@ class SECoursesTelaH3:
             if audio is not None and seconds > 0 and audio_mode != "none":
                 wav = write_wav(audio, os.path.join(work, "audio.wav"))
                 split = [split_ref(r) for r in refs]
-                video_refs = [i for i, (path, _) in enumerate(split) if path.lower().endswith((".mp4", ".mov", ".mkv", ".webm"))]
-                if plan.get("guide_video") and audio_mode == "forced" and video_refs:
-                    # with a guide video Tela forces the guide's own soundtrack (its server takes no audio file), so the
-                    # input audio becomes that soundtrack
+                video_refs = [i for i, (path, _) in enumerate(split) if path.lower().endswith(VIDEO_EXTENSIONS)]
+                if plan.get("guide_video") and audio_mode == "forced" and len(video_refs) == 1:
+                    # with one guide video Tela forces the guide's own soundtrack, so the input audio becomes that
+                    # soundtrack; with several it forces one standalone audio file
                     i = video_refs[0]
                     path, size = split[i]
                     refs[i] = mux_audio(path, wav, os.path.join(work, "guide_with_audio.mp4")) + size
@@ -561,6 +600,8 @@ class SECoursesTelaH3:
             else:
                 # without input audio Tela generates it; a guide video's soundtrack stays a reference only
                 body["audio"] = "none" if audio_mode == "none" else "generate"
+            if plan.get("extend") is not None:
+                body["extend"] = extend_arg(plan["extend"], body["audio"], work)
         if refs:
             body["refs"] = [self._ref(r, work) for r in refs]
 
@@ -573,16 +614,24 @@ class SECoursesTelaH3:
         finally:
             _TELA_UNLOAD_GUARD[0] = False
         started = time.time()
-        reply = rt.SERVER.render(body, interrupted=mm.processing_interrupted)
+        if image_mode:
+            reply = rt.SERVER.image(body, out, interrupted=mm.processing_interrupted)
+        else:
+            import comfy.utils
+            bar = comfy.utils.ProgressBar(100)
+            reply = rt.SERVER.render(body, out, interrupted=mm.processing_interrupted, progress=bar.update_absolute)
         if reply is None:
             raise mm.InterruptProcessingException()
         if after_render == "free VRAM":
             rt.SERVER.free()
         elif after_render == "stop server":
             rt.SERVER.stop()
-        report = (f"Tela {rt.TELA_VERSION} {'Spark' if spark else 'dense'} | {plan['route'].upper()} | {os.path.basename(dit)} {quant} | "
-                  f"{', '.join(lora_report) or 'no LoRA'} | {reply.get('frames')} frames {reply.get('width')}x{reply.get('height')} | "
-                  f"{time.time() - started:.1f} s (DiT {float(reply.get('dit_ms', 0)) / 1000:.1f} s)")
+        shape = f"{reply.get('frames')} frames {reply.get('width')}x{reply.get('height')}" if not image_mode else f"still {reply.get('size')}"
+        dit_ms = float((reply.get("tela") or {}).get("dit_ms") or 0)
+        build = "custom binary" if os.environ.get("SECOURSES_TELA_BIN") else rt.cuda_build()
+        report = (f"Tela {rt.TELA_VERSION} {build} {'Spark' if spark else 'dense'} | {plan['route'].upper()} | "
+                  f"{os.path.basename(dit)} {quant} | {', '.join(lora_report) or 'no LoRA'} | {shape} | "
+                  f"{time.time() - started:.1f} s" + (f" (DiT {dit_ms / 1000:.1f} s)" if dit_ms else ""))
         rt.log(report)
         if plan["prompt"] != prompt:
             rt.log("prompt for the model: " + plan["prompt"][:600])

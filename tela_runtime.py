@@ -6,9 +6,12 @@ while a preset runs through Tela: the node unloads ComfyUI's models, hands the i
 Docs: docs/tela_h3.md. Tests: tests/test_tela_h3.py."""
 
 import atexit
+import base64
+import functools
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -21,14 +24,16 @@ import urllib.error
 import urllib.request
 import zipfile
 
-# 0.4.1 fixed host-RAM crashes on 32 GB PCs with 12-16 GB GPUs (streamed blocks); 0.4.2 loads models faster with far less
-# host RAM (direct I/O, no huge pages, VAE prefetch during the DiT). 0.4.7: no Video VAE tile seams, Windows host-memory
-# fixes, the FP16 Video VAE file optional (the INT8 ConvRot file carries the full encoder), MP4 CRF per request, faster
-# Linux loading.
-TELA_VERSION = "0.4.7"
+# 0.4.7: no Video VAE tile seams, the FP16 Video VAE file optional. 0.5.x: faster kernels (sm_86/89/120), multi-video Ref2VA,
+# --extend continuation, FastH3 Omni and unpruned checkpoints, more samplers, prompt cache; 0.5.21 serves /v1/videos (with
+# progress) and turns the old POST /render off by default. Two builds per platform: cu134 (CUDA 13.4, L2 cache hints) for
+# drivers with CUDA 13.0+ (R580+), cu128 for CUDA 12.8+ drivers.
+TELA_VERSION = "0.5.21"
 RELEASES = {
-    "linux": ("tela-linux-x86_64.tar.gz", 596474275, "10ff6646cd472b63e59d837997a13726c9a10ef3c4938b52c673610c406c14ff"),
-    "win32": ("tela-windows-x86_64.zip", 611046645, "7989ede2e0ca22be987e940b075c1f28de559091567dbba9114589cba02eeb07"),
+    ("linux", "cu134"): ("tela-linux-x86_64-cu134.tar.gz", 499365688, "591026dd4b57363c82c85073b246552e227e4feb3cea05c5776965d9efb3e7ec"),
+    ("linux", "cu128"): ("tela-linux-x86_64-cu128.tar.gz", 632868070, "6d3f4bfaaa75481b8471010152157d8f2f2cfeca147d4deee3f97a60175ad81f"),
+    ("win32", "cu134"): ("tela-windows-x86_64-cu134.zip", 479485050, "44669d715816fa1e16beb6280f7038b1ba4117d0d5d1da2921e0be25feae996b"),
+    ("win32", "cu128"): ("tela-windows-x86_64-cu128.zip", 604272017, "5070637e50f69696ae19f60f13c9c3c858047b8c7a573b9738405f701bc98f30"),
 }
 RELEASE_URL = "https://github.com/sfumato-ai/tela/releases/download/v{version}/{name}"
 
@@ -45,6 +50,8 @@ DOWNLOADS = {
     AUDIO_VAE: "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
 }
 
+WORK_DIR = "work"  # tela serve's --work-dir, under io_dir(): where it writes each job's MP4 until the node collects it
+
 _LOCK = threading.RLock()
 
 
@@ -58,6 +65,26 @@ def platform_key():
     if sys.platform == "win32":
         return "win32"
     raise RuntimeError(f"Tela ships for Linux and Windows only; this system is {sys.platform}")
+
+
+@functools.lru_cache(maxsize=None)
+def cuda_build():
+    """'cu134' when the NVIDIA driver runs CUDA 13.0 or newer, else 'cu128' (Tela's own installer rule);
+    SECOURSES_TELA_CUDA (or Tela's TELA_CUDA) picks one. nvidia-smi prints 'CUDA Version: 13.0' up to the 59x drivers and
+    'CUDA UMD Version: 13.4' from the 600 drivers on (Tela 0.5.21's install.ps1 reads only the first form)."""
+    forced = (os.environ.get("SECOURSES_TELA_CUDA") or os.environ.get("TELA_CUDA") or "").strip().lower()
+    if forced:
+        if forced not in ("cu134", "cu128"):
+            raise ValueError(f"SECOURSES_TELA_CUDA must be cu134 or cu128, got '{forced}'")
+        return forced
+    smi = shutil.which("nvidia-smi") or os.path.join(os.environ.get("ProgramFiles", ""), "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe")
+    try:
+        text = subprocess.run([smi], capture_output=True, text=True, errors="replace", timeout=30,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    match = re.search(r"CUDA (?:UMD )?Version:\s*(\d+)\.", text)
+    return "cu134" if match and int(match.group(1)) >= 13 else "cu128"
 
 
 def home():
@@ -82,7 +109,6 @@ def prune_io(max_age_hours=24):
     Several ComfyUI services can share one io_dir() and prune at the same moment: a folder another service removes between the
     scan and its stat is skipped, never an error (five services on one host, December 13, 2026: four renders failed with
     FileNotFoundError from entry.stat())."""
-    import re
     cutoff = time.time() - max_age_hours * 3600
     for entry in os.scandir(io_dir()):
         if not (entry.is_dir(follow_symlinks=False) and re.fullmatch(r"\d{8}_[0-9a-f]{10}", entry.name)):
@@ -93,6 +119,14 @@ def prune_io(max_age_hours=24):
             continue
         if stale:
             shutil.rmtree(entry.path, ignore_errors=True)
+    # the servers' --work-dir: job MP4s a stopped server never handed over (the node deletes each job it collects)
+    if os.path.isdir(os.path.join(io_dir(), WORK_DIR)):
+        for entry in os.scandir(os.path.join(io_dir(), WORK_DIR)):
+            try:
+                if entry.is_file(follow_symlinks=False) and entry.stat().st_mtime < cutoff:
+                    os.remove(entry.path)
+            except FileNotFoundError:
+                continue
 
 
 def place(path, folder):
@@ -160,18 +194,18 @@ def binary():
         if not os.path.isfile(path):
             raise FileNotFoundError(f"SECOURSES_TELA_BIN points to a missing file: {path}")
         return path
-    key = platform_key()
-    name, size, digest = RELEASES[key]
-    root = os.path.join(home(), f"v{TELA_VERSION}")
+    key, build = platform_key(), cuda_build()
+    name, size, digest = RELEASES[key, build]
+    root = os.path.join(home(), f"v{TELA_VERSION}-{build}")
     exe = os.path.join(root, "bin", "tela.exe" if key == "win32" else "tela")
     with _LOCK:
         if os.path.isfile(exe):
             return exe
         archive = os.path.join(home(), "downloads", f"v{TELA_VERSION}", name)
         if not os.path.isfile(archive) or os.path.getsize(archive) != size:
-            log(f"installing Tela {TELA_VERSION} ({size / 1e6:.0f} MB, once)")
+            log(f"installing Tela {TELA_VERSION} {build} ({size / 1e6:.0f} MB, once)")
             _download(RELEASE_URL.format(version=TELA_VERSION, name=name), archive, size, digest)
-        staging = tempfile.mkdtemp(prefix=f"v{TELA_VERSION}.", dir=home())
+        staging = tempfile.mkdtemp(prefix=f"v{TELA_VERSION}-{build}.", dir=home())
         if name.endswith(".zip"):
             with zipfile.ZipFile(archive) as z:
                 for member in z.namelist():
@@ -194,7 +228,7 @@ def binary():
         os.replace(staging, root)
         if key == "linux":
             os.chmod(exe, 0o755)
-        log(f"Tela {TELA_VERSION} installed in {root}")
+        log(f"Tela {TELA_VERSION} {build} installed in {root}")
         return exe
 
 
@@ -417,11 +451,20 @@ class Server:
             i = flags.index("--vram-budget-choice")
             del flags[i:i + 2]
         flags += list(late_args() if late_args else [])
-        argv = [exe, "serve", "--listen", f"127.0.0.1:{port}", "--preview", "off"] + flags
+        # the node hands Tela files from io_dir() by path, and its job MP4s land in io_dir()/work
+        argv = [exe, "serve", "--listen", f"127.0.0.1:{port}", "--preview", "off", "--allow-local-paths",
+                "--work-dir", WORK_DIR] + flags
         if exe.endswith(".py"):  # a Python stand-in (tests)
             # the base interpreter: a Windows venv python.exe is a launcher whose child would outlive terminate()
             argv = [getattr(sys, "_base_executable", None) or sys.executable] + argv
         env = dict(os.environ, NO_COLOR="1", TELA_OVERWRITE="1", **(env_extra or {}))
+        # Tela 0.5.21 stops when it finds no ffmpeg: it uses the one this node uses (FFMPEG, else PATH)
+        ffmpeg = shutil.which(os.environ.get("FFMPEG") or "ffmpeg")
+        if ffmpeg and "TELA_FFMPEG" not in env:
+            env["TELA_FFMPEG"] = ffmpeg
+        # Tela's disk cache (prompt encodings, NVFP4 calibrations, RAM-short spill files) lives with its other files,
+        # not in the user profile (its default ~/.cache/tela)
+        env.setdefault("TELA_CACHE", os.path.join(home(), "cache"))
         if sys.platform == "win32":
             # tela.exe loads cudart/cublasLt from its own folder
             env["PATH"] = os.path.dirname(exe) + os.pathsep + env.get("PATH", "")
@@ -461,7 +504,9 @@ class Server:
             if self.proc.poll() is not None:
                 code, tail = self.proc.returncode, self.tail()
                 self.proc, self.key, self.url = None, None, None
-                raise RuntimeError(f"Tela server exited with code {code} during startup:\n{tail}")
+                hint = ("\nThis is Tela's CUDA 13 build (cu134); with an older NVIDIA driver update the driver or set "
+                        "SECOURSES_TELA_CUDA=cu128.") if "-cu134" in exe else ""
+                raise RuntimeError(f"Tela server exited with code {code} during startup:\n{tail}{hint}")
             try:
                 with urllib.request.urlopen(self.url + "/health", timeout=5) as response:
                     health = json.load(response)
@@ -476,9 +521,9 @@ class Server:
                 raise TimeoutError(f"Tela server not ready within {startup_timeout} s:\n{tail}")
             time.sleep(1.0)
 
-    def call(self, path, body=None, timeout=60):
+    def call(self, path, body=None, timeout=60, method=None):
         data = json.dumps(body).encode() if body is not None else None
-        request = urllib.request.Request(self.url + path, data=data, method="POST" if body is not None else "GET",
+        request = urllib.request.Request(self.url + path, data=data, method=method or ("POST" if body is not None else "GET"),
                                          headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -487,13 +532,54 @@ class Server:
             detail = exc.read().decode(errors="replace")[:4000]
             raise RuntimeError(f"Tela {path} failed (HTTP {exc.code}): {detail}") from None
 
-    def render(self, body, interrupted=None, timeout=7200):
-        """POST /render, waiting in a thread so a ComfyUI cancel can stop the server (Tela renders cannot be aborted)."""
+    def _cancel(self, interrupted):
+        """True (and the server stopped) when ComfyUI's cancel was pressed: a running Tela job cannot be aborted otherwise."""
+        if interrupted is not None and interrupted():
+            log("cancel requested: stopping the Tela server (its next run starts it again)")
+            self.stop()
+            return True
+        return False
+
+    def render(self, body, out, interrupted=None, progress=None, timeout=7200):
+        """A video job: POST /v1/videos, its 0-100 progress passed to `progress` while it runs, then its MP4 written to
+        `out` and the job deleted. The job reply (frames, width, height, tela timings), or None after a cancel."""
+        job = self.call("/v1/videos", body)["id"]
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._cancel(interrupted):
+                return None
+            try:
+                reply = self.call(f"/v1/videos/{job}")
+            except OSError:
+                if self.alive():
+                    raise
+                raise RuntimeError("Tela server stopped during the render:\n" + self.tail()) from None
+            if progress is not None:
+                progress(int(reply.get("progress") or 0))
+            if reply.get("status") == "completed":
+                break
+            if reply.get("status") == "failed":
+                error = (reply.get("error") or {}).get("message") or "no message"
+                raise RuntimeError(f"Tela render failed: {error}\n{self.tail(12)}")
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Tela render not done within {timeout} s:\n{self.tail(12)}")
+            time.sleep(0.5)
+        with urllib.request.urlopen(f"{self.url}/v1/videos/{job}/content", timeout=600) as response, open(out, "wb") as handle:
+            shutil.copyfileobj(response, handle, 8 << 20)
+        try:
+            self.call(f"/v1/videos/{job}", method="DELETE")
+        except (OSError, RuntimeError) as exc:  # the server reaps finished jobs after an hour by itself
+            log(f"could not delete job {job}: {exc}")
+        return reply
+
+    def image(self, body, out, interrupted=None, timeout=7200):
+        """A still: POST /v1/images/generations, waiting in a thread so a ComfyUI cancel can stop the server; the PNG is
+        written to `out`. The reply ('size' WxH), or None after a cancel."""
         result = {}
 
         def worker():
             try:
-                result["value"] = self.call("/render", body, timeout=timeout)
+                result["value"] = self.call("/v1/images/generations", dict(body, response_format="b64_json"), timeout=timeout)
             except Exception as exc:  # noqa: BLE001 - re-raised in the caller
                 result["error"] = exc
 
@@ -501,9 +587,7 @@ class Server:
         thread.start()
         while thread.is_alive():
             thread.join(0.5)
-            if interrupted is not None and interrupted():
-                log("cancel requested: stopping the Tela server (its next run starts it again)")
-                self.stop()
+            if self._cancel(interrupted):
                 return None
             if not self.alive():
                 thread.join(5)
@@ -511,10 +595,10 @@ class Server:
                     raise RuntimeError("Tela server stopped during the render:\n" + self.tail())
         if "error" in result:
             error = result["error"]
-            raise RuntimeError(f"Tela /render request failed: {type(error).__name__}: {error}\n{self.tail(12)}")
+            raise RuntimeError(f"Tela image request failed: {type(error).__name__}: {error}\n{self.tail(12)}")
         reply = result["value"]
-        if not reply.get("ok", False):
-            raise RuntimeError(f"Tela render failed: {json.dumps(reply)[:3000]}")
+        with open(out, "wb") as handle:
+            handle.write(base64.b64decode(reply["data"][0]["b64_json"]))
         return reply
 
     def free(self):

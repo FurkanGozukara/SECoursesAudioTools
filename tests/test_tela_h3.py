@@ -110,6 +110,63 @@ class SharedAcrossCopies(unittest.TestCase):
             self.assertIs(mm.load_models_gpu._secourses_original, original)
 
 
+class CudaBuild(unittest.TestCase):
+    """cu134 for every driver with CUDA 13.0 or newer (both nvidia-smi header forms), cu128 below that or without
+    nvidia-smi; the override is checked. Each build installs into its own folder from its own checksummed archive."""
+
+    def setUp(self):
+        rt.cuda_build.cache_clear()
+        self.addCleanup(rt.cuda_build.cache_clear)
+
+    def build(self, header, env=None):
+        rt.cuda_build.cache_clear()
+        done = types.SimpleNamespace(stdout=f"| NVIDIA-SMI 617.42   KMD Version: 617.42   {header} |\n")
+        with mock.patch.dict(os.environ, env or {}), mock.patch.object(rt.subprocess, "run", return_value=done):
+            for key in ("SECOURSES_TELA_CUDA", "TELA_CUDA"):
+                if not env or key not in env:
+                    os.environ.pop(key, None)
+            return rt.cuda_build()
+
+    def test_driver_cuda_13_and_newer_get_the_cuda_13_build(self):
+        for header in ("CUDA Version: 13.0", "CUDA Version: 13.2", "CUDA UMD Version: 13.4", "CUDA UMD Version: 13.9",
+                       "CUDA UMD Version: 14.1"):
+            self.assertEqual(self.build(header), "cu134", header)
+        for header in ("CUDA Version: 12.8", "CUDA Version: 12.9", ""):
+            self.assertEqual(self.build(header), "cu128", header)
+
+    def test_no_nvidia_smi_falls_back_and_the_override_wins(self):
+        with mock.patch.object(rt.subprocess, "run", side_effect=FileNotFoundError("nvidia-smi")), \
+                mock.patch.dict(os.environ, {"SECOURSES_TELA_CUDA": "", "TELA_CUDA": ""}):
+            self.assertEqual(rt.cuda_build(), "cu128")
+        self.assertEqual(self.build("CUDA UMD Version: 13.4", {"SECOURSES_TELA_CUDA": "cu128"}), "cu128")
+        self.assertEqual(self.build("CUDA Version: 12.8", {"TELA_CUDA": "CU134"}), "cu134")
+        with self.assertRaisesRegex(ValueError, "cu134 or cu128"):
+            self.build("", {"SECOURSES_TELA_CUDA": "cu130"})
+
+    def test_every_platform_has_both_builds(self):
+        for key in ("linux", "win32"):
+            names = {build: rt.RELEASES[key, build][0] for build in ("cu134", "cu128")}
+            self.assertTrue(all(build in name for build, name in names.items()), names)
+
+    def test_install_unpacks_the_chosen_build_into_its_own_folder(self):
+        import zipfile
+
+        def fake_download(url, target, size=None, expected=None):
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zipfile.ZipFile(target, "w") as z:
+                z.writestr("bin/tela.exe", b"MZ")
+            urls.append(url)
+
+        urls = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"SECOURSES_TELA_HOME": tmp, "SECOURSES_TELA_CUDA": "cu134"}), \
+                mock.patch.object(rt, "platform_key", return_value="win32"), mock.patch.object(rt, "_download", fake_download):
+            os.environ.pop("SECOURSES_TELA_BIN", None)
+            exe = rt.binary()
+            self.assertEqual(os.path.relpath(exe, tmp).replace("\\", "/"), f"v{rt.TELA_VERSION}-cu134/bin/tela.exe")
+        self.assertEqual(urls, [f"https://github.com/sfumato-ai/tela/releases/download/v{rt.TELA_VERSION}/tela-windows-x86_64-cu134.zip"])
+
+
 class ModelLinks(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -251,7 +308,8 @@ class ServerLifecycle(unittest.TestCase):
         self.tmp.cleanup()
 
     def requests(self):
-        return [json.loads(line) for line in open(self.record, encoding="utf-8")]
+        with open(self.record, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle]
 
     def test_reuses_the_warm_server_and_restarts_on_new_settings(self):
         self.server.ensure(["--spark", "on"], startup_timeout=60)
@@ -262,13 +320,71 @@ class ServerLifecycle(unittest.TestCase):
         self.assertNotEqual(self.server.proc.pid, pid)
         argv = [r["value"] for r in self.requests() if r["kind"] == "argv"]
         self.assertEqual([a[a.index("--spark") + 1] for a in argv], ["on", "off"])
+        # files reach Tela by path, and its job MP4s land in io_dir()/work
+        self.assertIn("--allow-local-paths", argv[0])
+        self.assertEqual(argv[0][argv[0].index("--work-dir") + 1], rt.WORK_DIR)
+
+    def test_tela_gets_the_nodes_ffmpeg_and_keeps_its_cache_beside_its_files(self):
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("no ffmpeg on PATH")
+        with mock.patch.dict(os.environ, {"FFMPEG": "ffmpeg"}):
+            for key in ("TELA_FFMPEG", "TELA_CACHE"):
+                os.environ.pop(key, None)
+            self.server.ensure([], startup_timeout=60)
+        env = [r["value"] for r in self.requests() if r["kind"] == "env"][0]
+        self.assertEqual(os.path.normcase(env["TELA_FFMPEG"]), os.path.normcase(shutil.which("ffmpeg")))
+        self.assertEqual(env["TELA_CACHE"], os.path.join(self.tmp.name, "cache"))
+
+    def test_a_video_job_reports_progress_hands_over_its_mp4_and_is_deleted(self):
+        self.server.ensure([], startup_timeout=60)
+        out = os.path.join(self.tmp.name, "x.mp4")
+        seen = []
+        reply = self.server.render({"prompt": "x", "size": "64x64", "frames": 22, "seed": 1}, out, progress=seen.append)
+        self.assertEqual((reply["frames"], reply["width"], reply["height"]), (22, 64, 64))
+        self.assertEqual(reply["tela"]["dit_ms"], 1500.0)
+        self.assertGreater(os.path.getsize(out), 0)
+        self.assertEqual(seen[-1], 100)
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual([r["value"] for r in self.requests() if r["kind"] == "DELETE"], [f"/v1/videos/{reply['id']}"])
+        self.assertEqual(os.listdir(os.path.join(rt.io_dir(), rt.WORK_DIR)), [])   # the job's own MP4 went with it
+
+    def test_a_failed_job_raises_its_message(self):
+        with mock.patch.dict(os.environ, {"FAKE_TELA_FAIL": "CUDA error: out of memory in window 2"}):
+            self.server.ensure([], startup_timeout=60)
+        with self.assertRaisesRegex(RuntimeError, "out of memory in window 2"):
+            self.server.render({"prompt": "x", "size": "64x64", "frames": 22, "seed": 1}, os.path.join(self.tmp.name, "x.mp4"))
+
+    def test_a_refused_request_names_tela_s_reason(self):
+        self.server.ensure([], startup_timeout=60)
+        with self.assertRaisesRegex(RuntimeError, r"HTTP 400.*'audio' must be"):
+            self.server.render({"prompt": "x", "size": "64x64", "frames": 22, "audio": "a.wav"}, os.path.join(self.tmp.name, "x.mp4"))
+
+    def test_a_still_comes_back_as_png(self):
+        self.server.ensure([], startup_timeout=60)
+        out = os.path.join(self.tmp.name, "x.png")
+        reply = self.server.image({"prompt": "x", "size": "64x96", "frames": 1, "seed": 1}, out)
+        self.assertEqual(reply["size"], "64x96")
+        with open(out, "rb") as handle:
+            self.assertEqual(handle.read(8), b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(self.requests()[-1]["value"]["response_format"], "b64_json")
 
     def test_cancel_stops_the_server(self):
         self.server.ensure([], startup_timeout=60)
         out = os.path.join(self.tmp.name, "x.mp4")
-        reply = self.server.render({"size": "64x64", "frames": 240, "out": out}, interrupted=lambda: True)
+        reply = self.server.render({"prompt": "x", "size": "64x64", "frames": 240}, out, interrupted=lambda: True)
         self.assertIsNone(reply)
         self.assertFalse(self.server.alive())
+
+    def test_old_job_files_are_pruned(self):
+        work = os.path.join(rt.io_dir(), rt.WORK_DIR)
+        os.makedirs(work, exist_ok=True)
+        old, new = os.path.join(work, "vid_old.mp4"), os.path.join(work, "vid_new.mp4")
+        for path in (old, new):
+            open(path, "wb").close()
+        os.utime(old, (0, 0))
+        rt.prune_io()
+        self.assertEqual(os.listdir(work), ["vid_new.mp4"])
 
 
 def _load_gallery():
@@ -349,9 +465,52 @@ class GalleryPlan(unittest.TestCase):
         pack = {"version": 2, "prompt": "x", "images": [], "videos": [], "audios": [], "refmods": [{"file": "a"}]}
         with self.assertRaisesRegex(ValueError, "Use Tela H3 engine"):
             tn.pack_plan(pack, 832, 1248, 124, "match", "", None, None, self.root)
-        pack["refmods"] = []
-        with self.assertRaisesRegex(ValueError, "Use Tela H3 engine"):
-            tn.pack_plan(pack, 832, 1248, 124, "match", "", {"image": torch.rand(1, 8, 8, 3), "context_frames": 22}, None, self.root)
+
+    def test_a_multi_frame_continuation_is_extended_like_the_native_guide(self):
+        # the Auto adapter anchors the context frames at frame 0 (MiniMaxH3AddGuide): no first frame, no continuation
+        # picture, no alignment line
+        context = {"image": torch.rand(22, 8, 8, 3), "context_frames": 22,
+                   "audio": {"waveform": torch.zeros(1, 2, 44100), "sample_rate": 48000}}
+        pack = {"version": 2, "prompt": "He keeps walking.", "images": [], "videos": [], "audios": [], "refmods": []}
+        plan = tn.pack_plan(pack, 832, 1248, 124, "match", "", context, None, self.root)
+        self.assertEqual(plan["route"], "fl2va")
+        self.assertIsNone(plan["first_frame"])
+        self.assertEqual(plan["prompt"], "He keeps walking.")
+        self.assertIs(plan["extend"]["frames"], context["image"])
+        self.assertIs(plan["extend"]["audio"], context["audio"])
+        pack["images"] = [self.entry(self.image)]
+        pack["prompt"] = "@image1 keeps walking."
+        plan = tn.pack_plan(pack, 832, 1248, 124, "match", "", context, None, self.root)
+        self.assertEqual(plan["route"], "ref2va")
+        self.assertEqual(len(plan["refs"]), 1)                     # no continuation picture beside the context
+        self.assertNotIn("exact starting frame", plan["prompt"])
+        self.assertIsNotNone(plan["extend"])
+        pack["images"], pack["prompt"] = [], "x"
+        with self.assertRaisesRegex(ValueError, "longer than its 22-frame"):
+            tn.pack_plan(pack, 832, 1248, 22, "match", "", context, None, self.root)
+        with self.assertRaisesRegex(ValueError, "last frame cannot be combined"):
+            tn.pack_plan(pack, 832, 1248, 124, "match", "", context, torch.rand(1, 8, 8, 3), self.root)
+        with self.assertRaisesRegex(ValueError, "1, 5, 22, 39, or 56"):
+            tn.pack_plan(pack, 832, 1248, 124, "match", "", dict(context, context_frames=7), None, self.root)
+        one = tn.pack_plan(pack, 832, 1248, 124, "match", "", {"image": context["image"][-1:], "context_frames": 1}, None, self.root)
+        self.assertIsNone(one["extend"])                           # one frame stays the first frame
+        self.assertEqual(one["first_frame"].shape[0], 1)
+
+    def test_several_reference_videos_keep_their_tokens(self):
+        clips = []
+        for index in (1, 2):
+            clip = os.path.join(self.root, f"clip{index}.mp4")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x64:r=24", "-f", "lavfi", "-i",
+                            "sine=frequency=220:sample_rate=48000", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", clip], check=True)
+            clips.append(self.entry(clip))
+        pack = {"version": 2, "prompt": "@image1 dances like @video1 in the street of @video2.", "video_fps": 24.0,
+                "max_seconds": 15.0, "images": [self.entry(self.image)], "videos": clips, "audios": [], "refmods": []}
+        plan = tn.pack_plan(pack, 256, 384, 22, "match", "", None, None, self.root)
+        self.assertEqual(plan["route"], "ref2va")
+        self.assertIn("<Video 1>", plan["prompt"])
+        self.assertIn("<Video 2>", plan["prompt"])
+        self.assertEqual([os.path.basename(tn.split_ref(r)[0]) for r in plan["refs"][1:]], ["ref_video_1.mp4", "ref_video_2.mp4"])
 
 
 class NodeRender(unittest.TestCase):
@@ -376,7 +535,9 @@ class NodeRender(unittest.TestCase):
         self.tmp.cleanup()
 
     def requests(self, kind):
-        return [json.loads(line)["value"] for line in open(self.record, encoding="utf-8") if json.loads(line)["kind"] == kind]
+        with open(self.record, encoding="utf-8") as handle:
+            rows = [json.loads(line) for line in handle]
+        return [row["value"] for row in rows if row["kind"] == kind]
 
     def test_lip_sync_inputs_reach_tela_and_the_video_returns(self):
         node = tn.SECoursesTelaH3()
@@ -386,14 +547,16 @@ class NodeRender(unittest.TestCase):
         result = node.render("A man speaks.", 96, 128, 0, 5, True, tn.DEFAULT_CHECKPOINT, tn.DEFAULT_SPEED_LORA, 1.0, "euler",
                              tn.TURBO_4STEP_KNOTS, "6/3", 1.0, "forced", first_frame=image, audio=audio, noise=noise)
         video, images, out_audio, report = result["result"]
-        body = self.requests("/render")[0]
+        self.assertEqual(self.requests("/render"), [])  # Tela 0.5.21 answers the old route with 404
+        body = self.requests("/v1/videos")[0]
         self.assertEqual(body["frames"], 56)            # 2 s -> 48 frames -> 56 on the 17k+5 grid
         self.assertEqual(body["seed"], 20261001)        # the preset's RandomNoise seed drives Tela too
         self.assertEqual(body["audio"], "forced")
         self.assertEqual(body["size"], "96x128")
         self.assertEqual(body["crf"], tn.TELA_MP4_CRF)  # near-lossless intermediate MP4 (Tela 0.4.5+)
+        self.assertNotIn("out", body)                   # the server names the job's MP4; the node downloads it
         # every path is relative to the server's working folder, without a drive letter
-        for path in [body["first_frame"], body["out"], *body["refs"]]:
+        for path in [body["first_frame"], *body["refs"]]:
             self.assertNotIn(":", path)
             self.assertFalse(os.path.isabs(path))
         self.assertTrue(body["first_frame"].endswith("first_frame.png") and os.path.isfile(os.path.join(rt.io_dir(), body["first_frame"])))
@@ -409,9 +572,95 @@ class NodeRender(unittest.TestCase):
         # the VRAM budget is measured when the server starts; the choice only keys the warm server
         self.assertNotIn("--vram-budget-choice", argv)
         self.assertRegex(argv[argv.index("--vram-budget") + 1], r"^(auto|\d+mb)$")
+        self.assertEqual(argv[argv.index("--spark-reblock-reuse") + 1], "off")   # 4 steps with Spark
         self.assertEqual(video.get_components().images.shape[0], 56)
         self.assertEqual(images.shape[0], 1)
         self.assertIn("Spark", report)
+        self.assertIn(f"Tela {rt.TELA_VERSION}", report)
+        self.assertIn("(DiT 1.5 s)", report)
+
+    def test_spark_reblock_reuse_stays_on_for_longer_schedules_and_dense(self):
+        node = tn.SECoursesTelaH3()
+        eight = "1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0"
+        for spark, knots, expected in ((True, eight, False), (False, tn.TURBO_4STEP_KNOTS, False), (True, "", False),
+                                       (True, tn.REF2VA_4STEP_KNOTS, True)):
+            rt.SERVER.stop()
+            node.render("x", 64, 64, 5, 1, spark, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, "euler", knots, "6/3", 1.0, "generate")
+            argv = self.requests("argv")[-1]
+            self.assertEqual("--spark-reblock-reuse" in argv, expected, (spark, knots))
+
+    def test_new_samplers_are_offered_and_the_old_ones_kept(self):
+        offered = tn.SECoursesTelaH3.INPUT_TYPES()["required"]["sampler"][0]
+        for name in ("euler", "lcm", "piflow", "res_multistep", "res_2s", "er_sde", "dpmpp_2m", "dpmpp_2m_sde",
+                     "dpmpp_3m_sde", "euler_ancestral"):
+            self.assertIn(name, offered)
+        node = tn.SECoursesTelaH3()
+        node.render("x", 64, 64, 5, 1, True, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, "res_multistep", "", "6/3", 1.0, "generate")
+        self.assertEqual(self.requests("/v1/videos")[-1]["sampler"], "res_multistep")
+        argv = self.requests("argv")[-1]
+        self.assertEqual(argv[argv.index("--sampler") + 1], "res_multistep")
+
+    def test_samplers_with_a_step_history_render_their_windows_pinned(self):
+        node = tn.SECoursesTelaH3()
+        for sampler, blend, expected in (("res_multistep", "auto", "pin"), ("dpmpp_3m_sde", "auto", "pin"),
+                                         ("euler", "auto", None), ("euler", "average", "average"), ("er_sde", "pin", "pin")):
+            rt.SERVER.stop()
+            node.render("x", 64, 64, 5, 1, True, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, sampler, "", "6/3", 1.0, "generate",
+                        window_blend=blend)
+            argv = self.requests("argv")[-1]
+            got = argv[argv.index("--window-blend") + 1] if "--window-blend" in argv else None
+            self.assertEqual(got, expected, (sampler, blend))
+
+    def test_a_still_renders_through_the_images_endpoint(self):
+        node = tn.SECoursesTelaH3()
+        result = node.render("A red chair.", 96, 64, 1, 3, True, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, "euler",
+                             tn.TURBO_4STEP_KNOTS, "6/3", 1.0, "none")
+        video, images, audio, report = result["result"]
+        body = self.requests("/v1/images/generations")[0]
+        self.assertEqual((body["frames"], body["size"]), (1, "96x64"))
+        self.assertNotIn("audio", body)
+        self.assertEqual(tuple(images.shape), (1, 64, 96, 3))
+        self.assertIn("still 96x64", report)
+
+    def test_a_multi_frame_continuation_reaches_tela_as_extend(self):
+        import subprocess as sp
+        context = {"image": torch.rand(22, 64, 64, 3), "context_frames": 22,
+                   "audio": {"waveform": torch.zeros(1, 2, 44100), "sample_rate": 48000}}
+        node = tn.SECoursesTelaH3()
+        node.render("He keeps walking.", 64, 64, 56, 1, True, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, "euler", "", "6/3", 1.0,
+                    "generate", continuation_frame=context)
+        body = self.requests("/v1/videos")[-1]
+        self.assertNotIn("first_frame", body)
+        # keyframe conditioning like ComfyUI's MiniMaxH3AddGuide (Tela's hard lock refuses sound on a 22-frame span)
+        self.assertTrue(body["extend"].endswith("context.mp4:soft"))
+        clip = os.path.join(rt.io_dir(), body["extend"][:-len(":soft")])
+        probe = sp.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,nb_frames", "-of", "json", clip],
+                       capture_output=True, text=True, check=True)
+        streams = json.loads(probe.stdout)["streams"]
+        self.assertEqual(sorted(s["codec_type"] for s in streams), ["audio", "video"])
+        self.assertEqual(int(next(s for s in streams if s["codec_type"] == "video")["nb_frames"]), 22)
+        locked = {"waveform": torch.zeros(1, 1, 48000 * 2), "sample_rate": 48000}
+        node.render("He keeps walking.", 64, 64, 56, 1, True, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, "euler", "", "6/3", 1.0,
+                    "forced", continuation_frame=context, audio=locked)
+        self.assertTrue(self.requests("/v1/videos")[-1]["extend"].endswith("context.mp4:soft"))  # beside a forced soundtrack too
+        node.render("He keeps walking.", 64, 64, 56, 1, True, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, "euler", "", "6/3", 1.0,
+                    "none", continuation_frame=context)
+        self.assertTrue(self.requests("/v1/videos")[-1]["extend"].endswith("context.mp4:soft:no-audio"))
+
+    def test_several_guide_videos_with_locked_audio_send_it_as_its_own_track(self):
+        import subprocess as sp
+        clips = []
+        for index in (1, 2):
+            clip = os.path.join(self.tmp.name, f"guide{index}.mp4")
+            sp.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x64:r=24", "-t", "1", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", clip], check=True)
+            clips.append({"kind": "path", "value": clip, "size": ""})
+        node = tn.SECoursesTelaH3()
+        node.render("<Video 1> meets <Video 2>.", 64, 64, 22, 1, True, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, "euler", "",
+                    "6/3", 1.0, "forced", audio={"waveform": torch.zeros(1, 2, 48000), "sample_rate": 48000}, tela_refs=clips)
+        body = self.requests("/v1/videos")[-1]
+        self.assertEqual([os.path.basename(r) for r in body["refs"]], ["guide1.mp4", "guide2.mp4", "audio.wav"])
+        self.assertEqual(body["audio"], "forced")
 
     def test_keyframes_are_fitted_to_the_canvas_like_the_native_nodes(self):
         from PIL import Image
@@ -423,7 +672,7 @@ class NodeRender(unittest.TestCase):
             node.render("A man walks.", 96, 96, 22, 5, True, tn.DEFAULT_CHECKPOINT, tn.DEFAULT_SPEED_LORA, 1.0, "euler",
                         tn.TURBO_4STEP_KNOTS, "6/3", 1.0, "generate", first_frame=frame, last_frame=frame.clone(),
                         keyframe_fit=fit)
-            body = self.requests("/render")[-1]
+            body = self.requests("/v1/videos")[-1]
             for key, white in zip(("first_frame", "last_frame"), top_white):
                 png = Image.open(os.path.join(rt.io_dir(), body[key]))
                 self.assertEqual(png.size, (96, 96), f"{fit} {key}")
@@ -431,7 +680,7 @@ class NodeRender(unittest.TestCase):
                 self.assertEqual(png.getpixel((48, 2))[0] > 200, white, f"{fit} {key}")
         node.render("A man walks.", 96, 96, 22, 5, True, tn.DEFAULT_CHECKPOINT, tn.DEFAULT_SPEED_LORA, 1.0, "euler",
                     tn.TURBO_4STEP_KNOTS, "6/3", 1.0, "generate", first_frame=frame, keyframe_fit="tela")
-        body = self.requests("/render")[-1]
+        body = self.requests("/v1/videos")[-1]
         self.assertEqual(Image.open(os.path.join(rt.io_dir(), body["first_frame"])).size, (96, 192))
 
     def test_references_keep_their_order_and_switch_to_ref2va(self):
@@ -443,7 +692,7 @@ class NodeRender(unittest.TestCase):
         node.render("<Picture 1> and <Picture 2> talk.", 64, 64, 5, 1, True, tn.DEFAULT_CHECKPOINT, tn.DEFAULT_SPEED_LORA, 1.0,
                     "euler", tn.TURBO_4STEP_KNOTS, "6/3", 1.0, "generate", tela_refs=refs,
                     ref2va_speed_lora="ref2v.safetensors", ref2va_shift="12/3")
-        body = self.requests("/render")[0]
+        body = self.requests("/v1/videos")[0]
         names = [os.path.basename(r) for r in body["refs"]]
         self.assertEqual(names, ["ref_0_0.png:0.92mp", "ref_1_0.png", "ref_1_1.png", "ref_2.wav"])
         argv = self.requests("argv")[0]
@@ -462,7 +711,7 @@ class NodeRender(unittest.TestCase):
         node.render("<Picture 1> swaps into <Video 1>.", 64, 64, 22, 1, True, tn.DEFAULT_CHECKPOINT, tn.NONE, 1.0, "euler", "",
                     "6/3", 1.0, "forced", audio={"waveform": torch.zeros(1, 2, 48000), "sample_rate": 48000}, tela_refs=refs,
                     guide_video=None)
-        body = self.requests("/render")[0]
+        body = self.requests("/v1/videos")[0]
         self.assertEqual(body["audio"], "forced")
         self.assertEqual(len(body["refs"]), 2)                     # no extra audio file beside the guide
         self.assertTrue(body["refs"][1].endswith("guide_with_audio.mp4"))

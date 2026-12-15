@@ -12,15 +12,20 @@ presets carry it behind two switches:
 
 Presets without the switch keep ComfyUI's engine because Tela has no equivalent for what they do: Audio Only, Background Replace,
 Genjutsu FastH3 and Masked Edit, Long Lip Synch and Streaming, RefMod Builder, Video Upscale, the KJNodes Empty Image preset
-(MiniMaxH3PromptWeight conditioning), the Pika H3 Flex presets (context and story windows) and the FastH3 Omni presets (Tela cannot
-load the FastH3 Omni checkpoint: its `final_layer.audio_out` head is 1024 wide where H3 has 32).
+(MiniMaxH3PromptWeight conditioning), the Pika H3 Flex presets (context and story windows) and the FastH3 Omni presets (Tela
+loads the FastH3 Omni checkpoint since 0.5.4, but these presets have not been given the switch yet).
 
 ## What it needs
 
-- Tela itself: on first use the node downloads the pinned release (v0.4.7, about 600 MB, checksum-verified) into
-  `ComfyUI/models/tela/v0.4.7`; older version folders can be deleted. Linux and Windows, NVIDIA RTX 30xx/40xx/50xx and RTX A-series/PRO (sm_86, sm_89, sm_120), driver
-  with CUDA 12.8+, `ffmpeg` on PATH (the requirements installer provides it). `SECOURSES_TELA_BIN` points to another Tela binary,
+- Tela itself: on first use the node downloads the pinned release (v0.5.21, 480 to 630 MB, checksum-verified) into
+  `ComfyUI/models/tela/v0.5.21-cu134` or `-cu128`; older version folders and `downloads/v0.4.*` can be deleted. Linux and
+  Windows, NVIDIA RTX 30xx/40xx/50xx and RTX A-series/PRO (sm_86, sm_89, sm_120), `ffmpeg` on PATH (the requirements installer
+  provides it; Tela gets the same one through `TELA_FFMPEG`). `SECOURSES_TELA_BIN` points to another Tela binary,
   `SECOURSES_TELA_HOME` moves the folder.
+- The CUDA build follows the driver, not the installed CUDA toolkit or PyTorch: each build carries its own CUDA runtime and
+  cuBLASLt (beside `tela.exe` on Windows, in `lib/` on Linux). A driver that reports CUDA 13 or later (R580+, any 13.x such as
+  13.0, 13.2 or 13.4, also 14+) gets the CUDA 13.4 build `cu134`; an older driver with CUDA 12.8+ gets `cu128`.
+  `SECOURSES_TELA_CUDA=cu128` (or `cu134`) forces one; if the cu134 build fails to start, the error says so.
 - The preset's own checkpoint and LoRAs and its Video VAE `vae/minimax_h3_video_vae_int8_convrot.safetensors` (read from the
   ComfyUI folders, also SwarmUI's through extra_model_paths), plus one file Tela reads that the ComfyUI branch does not use:
   `text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (in the SwarmUI model downloader's MiniMax H3 bundle; a
@@ -32,7 +37,9 @@ so the node links the files it needs into `models/tela/models` (symbolic links, 
 to the one folder that holds them). On a drive that takes no links at all (exFAT, FAT32, a network share) Tela reads the files in
 place when one folder on that drive holds every one of them directly in those subfolders, as ComfyUI's `models` folder does;
 otherwise the error names each link's own failure (mklink's message included) and that way out. Inputs and outputs live in
-`models/tela/io` (folders older than a day are removed); Tela gets relative paths there.
+`models/tela/io` (folders and `io/work` job files older than a day are removed); Tela gets relative paths there
+(`--allow-local-paths`). Tela's own cache (prompt encodings, NVFP4 calibrations, spill files when RAM is short) lives in
+`models/tela/cache`.
 
 ## VRAM: 8 GB to 96 GB cards
 
@@ -53,7 +60,8 @@ Tela; a size (6 to 48 GB) caps it for a GPU you share. Measured on an RTX A6000 
 
 Lower RAM: the text encoder and the streamed DiT blocks live in RAM (memory-mapped when RAM is short, which is slower); Tela
 0.4.1 fixed two crashes of 32 GB RAM PCs with 12-16 GB GPUs; 0.4.2 loads the models faster with much less host RAM; 0.4.3
-fixed Windows host-memory handling and 0.4.7 loads faster on Linux.
+fixed Windows host-memory handling and 0.4.7 loads faster on Linux. Tela 0.5 plans the DiT, text encoder and Video VAE streaming
+together and spills to disk (`models/tela/cache/spill`) when RAM is short.
 
 When ComfyUI later needs VRAM that does not fit beside a warm Tela server (the same preset with the switch off, another
 workflow), the server is stopped first.
@@ -63,15 +71,28 @@ workflow), the server is stopped first.
 - One warm `tela serve` per ComfyUI process; the next run with the same checkpoint, LoRAs, Spark and schedule starts at once. A
   changed setting restarts it. `after_render`: keep warm (default), free VRAM, or stop server. ComfyUI's Unload Models / Free model
   and node cache also stop it. Cancel in ComfyUI stops the server (a Tela render cannot be aborted otherwise).
-- Before a render the node unloads ComfyUI's own models.
+- Before a render the node unloads ComfyUI's own models. Renders run as Tela jobs (`/v1/videos`, `/v1/images/generations`);
+  ComfyUI's progress bar follows Tela's progress.
 - A failure's error text names its error type, the code lines that raised it and the last lines of the Tela server log
   (`models/tela/logs/serve_<pid>.log`), also when the error has no text of its own (SwarmUI shows only this text).
 - Inputs: prompt (the final prompt the ComfyUI branch encodes), width, height, frames (0: from the audio length on the 17k+5
   grid), seed or a `RandomNoise` node, first and last frame, audio (forced: the locked soundtrack drives the lips; generate; none),
-  reference gallery entries, reference images, a guide video, a LORA_STACK and extra LoRA lines (`file:strength[:fold|branch|ref]`).
+  reference gallery entries, reference images, guide videos (several keep `<Video 1>`, `<Video 2>`; with forced audio a guide's
+  soundtrack is muxed in only when there is one guide video, otherwise the audio goes in as its own reference), a LORA_STACK and
+  extra LoRA lines (`file:strength[:fold|branch|ref]`).
+- Continuing a batch from 5, 22, 39 or 56 previous frames uses Tela's `--extend ...:soft`: the frames and their audio
+  condition frame 0 like ComfyUI's `MiniMaxH3AddGuide` (Tela's default hard lock takes audio only on 39 + 51k frame spans
+  and never beside forced audio); 1 frame stays a first frame.
+- Samplers: euler, lcm, piflow and Tela 0.5's res_2s, res_multistep, euler_ancestral, er_sde, dpmpp_2m, dpmpp_2m_sde and
+  dpmpp_3m_sde. res_multistep, er_sde and the dpmpp samplers keep a step history, which Tela refuses with blended
+  windows, so with `window_blend` auto the node passes `--window-blend pin` for them (also covers the windows Tela makes by
+  itself when VRAM is short). Spark renders with 4 or fewer steps turn Tela's `--spark-reblock-reuse` off (Tela's advice: windowed few-step
+  renders otherwise lose the subject; about 1% slower).
 - Output: VIDEO (Tela's MP4 at CRF 10, near-lossless, since the preset's slice and save nodes encode it again; Tela 0.4.5
   removed the Video VAE's tile seams), the first frame (or every frame with `decode_frames`),
   AUDIO and a report line.
+
+Not wired: Tela's guidance/SLG options, `--dub`, upscalers, ControlNet, dials and output metadata.
 
 Tests: `python -m unittest custom_nodes.SECoursesAudioTools.tests.test_tela_h3` from the ComfyUI folder (no GPU; a stand-in
 server, `tests/fake_tela_serve.py`).

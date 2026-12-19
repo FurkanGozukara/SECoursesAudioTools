@@ -79,7 +79,9 @@ workflow), the server is stopped first.
   (`models/tela/logs/serve_<pid>.log`), also when the error has no text of its own (SwarmUI shows only this text).
 - Inputs: prompt (the final prompt the ComfyUI branch encodes), width, height, frames (0: from the audio length on the 17k+5
   grid), seed or a `RandomNoise` node, first and last frame, audio (forced: the locked soundtrack drives the lips; generate; none),
-  reference gallery entries, reference images, guide videos (several keep `<Video 1>`, `<Video 2>`; with forced audio a guide's
+  reference gallery entries, RefMods (`@refmod1` etc from the Optional RefMods stack or the `refmods` input, sent to Tela via
+  `refmod` with any embedded preview passed as `:prompt` so Qwen3-VL sees the subject at 0 ms VAE encode), reference images, guide
+  videos (several keep `<Video 1>`, `<Video 2>`; with forced audio a guide's
   soundtrack is muxed in only when there is one guide video, otherwise the audio goes in as its own reference), a LORA_STACK and
   extra LoRA lines (`file:strength[:fold|branch|ref]`).
 - Tela takes a reference video as the clip to render again: with one about as long as the output it repeats that video almost

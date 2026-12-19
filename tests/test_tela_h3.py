@@ -461,10 +461,58 @@ class GalleryPlan(unittest.TestCase):
         plan = tn.pack_plan(pack, 832, 1248, 124, "match", line, torch.rand(1, 8, 8, 3), None, self.root)
         self.assertEqual(plan["prompt"], line)
 
-    def test_what_tela_cannot_do_is_refused_with_a_way_out(self):
-        pack = {"version": 2, "prompt": "x", "images": [], "videos": [], "audios": [], "refmods": [{"file": "a"}]}
-        with self.assertRaisesRegex(ValueError, "Use Tela H3 engine"):
-            tn.pack_plan(pack, 832, 1248, 124, "match", "", None, None, self.root)
+    def test_refmods_switch_to_ref2va_translate_tokens_and_filter_bundles(self):
+        from io import BytesIO
+        from PIL import Image
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+        import FoleyExtension.refmod_nodes as rm
+
+        buf = BytesIO()
+        Image.new("RGB", (32, 32), (200, 120, 80)).save(buf, "JPEG", quality=90)
+        preview = torch.frombuffer(bytearray(buf.getvalue()), dtype=torch.uint8)
+        rm_dir = os.path.join(self.root, "refmods", "sub")
+        os.makedirs(rm_dir, exist_ok=True)
+        bundle_path = os.path.join(rm_dir, "hero.safetensors")
+        save_file({
+            "ref_0": torch.zeros(1, 24, 1, 4, 4),
+            "ref_0_enc_0": preview,
+            "ref_1": torch.zeros(1, 32, 2, 10),
+        }, bundle_path, metadata={"refmod_meta": json.dumps({
+            "_format_version": 5, "kind": "bundle", "name": "hero", "members": [
+                {"_format_version": 4, "name": "hero pic", "kind": "image", "latent_t": 1, "latent_h": 4, "latent_w": 4},
+                {"_format_version": 4, "name": "hero voice", "kind": "audio", "latent_t": 10, "latent_h": 0, "latent_w": 0},
+            ]})})
+        with mock.patch.object(rm, "refmod_roots", return_value=[rm.Path(os.path.join(self.root, "refmods"))]):
+            # full bundle beside an image ref: @image1 is <Picture 1>, @refmod1 becomes <Picture 2> and <Audio 1>
+            pack = {"version": 2, "prompt": "@image1 talks with @refmod1.", "video_fps": 24.0, "max_seconds": 15.0,
+                    "images": [self.entry(self.image)], "videos": [], "audios": [],
+                    "refmods": [{"file": "sub/hero.safetensors", "strength": 0.75, "components": "all", "slot": 1}]}
+            plan = tn.pack_plan(pack, 256, 256, 22, "match", "", None, None, self.root)
+            self.assertEqual(plan["route"], "ref2va")
+            self.assertIn("<Picture 1> talks with <Picture 2> and <Audio 1>.", plan["prompt"])
+            self.assertEqual(plan["refmods"], ["sub_hero.safetensors:0.75"])
+            self.assertEqual(plan["refmod_files"]["sub_hero.safetensors"], bundle_path)
+            self.assertTrue(plan["refs"][-1].endswith(":prompt"))
+
+            # visual-only filter writes a filtered v5 bundle with only the image member
+            pack_vis = {"version": 2, "prompt": "@refmod1 waves.", "images": [], "videos": [], "audios": [],
+                        "refmods": [{"file": "sub/hero.safetensors", "strength": 1.0, "components": "visual", "slot": 1}]}
+            plan_vis = tn.pack_plan(pack_vis, 256, 256, 22, "match", "", None, None, self.root)
+            self.assertEqual(plan_vis["route"], "ref2va")
+            self.assertEqual(plan_vis["prompt"], "<Picture 1> waves.")
+            self.assertEqual(len(plan_vis["refmods"]), 1)
+            filtered = plan_vis["refmod_files"][plan_vis["refmods"][0]]
+            with safe_open(filtered, framework="pt", device="cpu") as sf:
+                meta = json.loads(sf.metadata()["refmod_meta"])
+                self.assertEqual([m["kind"] for m in meta["members"]], ["image"])
+                self.assertEqual(list(sf.keys()), ["ref_0"])
+
+            # unenabled @refmod2 token fails clearly
+            bad = {"version": 2, "prompt": "@refmod2 waves.", "images": [], "videos": [], "audios": [],
+                   "refmods": [{"file": "sub/hero.safetensors", "strength": 1.0, "components": "all", "slot": 1}]}
+            with self.assertRaisesRegex(ValueError, "@refmod2"):
+                tn.pack_plan(bad, 256, 256, 22, "match", "", None, None, self.root)
 
     def test_a_multi_frame_continuation_is_extended_like_the_native_guide(self):
         # the Auto adapter anchors the context frames at frame 0 (MiniMaxH3AddGuide): no first frame, no continuation
@@ -699,6 +747,25 @@ class NodeRender(unittest.TestCase):
         self.assertEqual(argv[argv.index("--checkpoint") + 1], tn.DEFAULT_REF2VA_CHECKPOINT)
         self.assertEqual(argv[argv.index("--shift") + 1], "12/3")
         self.assertIn("ref2v.safetensors:1", argv)
+
+    def test_refmods_input_reaches_tela_and_switches_to_ref2va(self):
+        from safetensors.torch import save_file
+        rm_dir = os.path.join(self.tmp.name, "refmods")
+        os.makedirs(rm_dir, exist_ok=True)
+        v2 = os.path.join(rm_dir, "vanellope.safetensors")
+        save_file({"latent": torch.zeros(1, 24, 2, 4, 4)}, v2, metadata={"refmod_meta": json.dumps({
+            "name": "vanellope", "kind": "video", "latent_t": 2, "latent_h": 4, "latent_w": 4, "_format_version": 2})})
+        node = tn.SECoursesTelaH3()
+        sel = json.dumps([{"file": "vanellope.safetensors", "enabled": True, "strength": 0.85, "components": "all", "slot": 1}])
+        with mock.patch.object(tn, "_refmod_nodes", return_value=None):
+            node.render("@refmod1 waves.", 64, 64, 5, 1, True, tn.DEFAULT_CHECKPOINT, tn.DEFAULT_SPEED_LORA, 1.0, "euler",
+                        tn.TURBO_4STEP_KNOTS, "6/3", 1.0, "generate", refmods=sel)
+        body = self.requests("/v1/videos")[-1]
+        self.assertEqual(body["refmod"], ["vanellope.safetensors:0.85"])
+        self.assertEqual(body["prompt"], "<Video 1> waves.")
+        self.assertNotIn("refs", body)
+        argv = self.requests("argv")[-1]
+        self.assertEqual(argv[argv.index("--checkpoint") + 1], tn.DEFAULT_REF2VA_CHECKPOINT)
 
     def test_guide_video_with_locked_audio_carries_that_audio_as_its_soundtrack(self):
         import subprocess as sp

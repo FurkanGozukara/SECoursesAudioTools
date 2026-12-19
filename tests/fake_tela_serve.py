@@ -43,6 +43,9 @@ def check(body):
     audio = body.get("audio")
     if audio is not None and audio not in ("forced", "generate", "none") and not audio.startswith("forced:"):
         return f"'audio' must be forced, generate, or none, got '{audio}'"
+    for item in body.get("refmod") or []:
+        if "/" in item or "\\" in item:
+            return f"'refmod' must be a bare model identifier without path separators, got '{item}'"
     return None
 
 

@@ -289,6 +289,9 @@ def link_category(view, category, files):
             os.link(source, link)
             continue
         except OSError as exc:
+            if category == "refmods":
+                shutil.copy2(source, link)
+                continue
             failed[name] = exc
     if not failed:
         return folder

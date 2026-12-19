@@ -7,8 +7,10 @@ ComfyUI branch uses (the reference gallery pack is replayed with the gallery's o
 (or the PNG as IMAGE). Spark is Tela's sparse attention (faster); off renders dense.
 Docs: docs/tela_h3.md. Tests: tests/test_tela_h3.py."""
 
+import json
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -33,6 +35,7 @@ DEFAULT_REF2VA_SPEED_LORA = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safe
 NONE = "None"
 REF_PACK_TYPE = "SECOURSES_REF_PACK"
 OPTIONAL_IMAGE_TYPE = "SECOURSES_OPTIONAL_IMAGE"
+REFMOD_LABELS = {"image": "Picture", "video": "Video", "audio": "Audio"}
 MAX_IMAGES, MAX_VIDEOS, MAX_AUDIOS = 9, 3, 3
 # Tela's flow-matching samplers; the multistep ones (res_multistep, dpmpp_*, er_sde) window only with window_blend pin
 SAMPLERS = ["euler", "lcm", "piflow", "res_2s", "res_multistep", "euler_ancestral", "er_sde", "dpmpp_2m", "dpmpp_2m_sde",
@@ -175,6 +178,133 @@ def gallery():
                        "(installed by the ComfyUI installer).")
 
 
+def _refmod_nodes():
+    """FoleyExtension's RefMod module (loaded by ComfyUI/SwarmUI), for shared root, selection and metadata parsing."""
+    for module in list(sys.modules.values()):
+        path = (getattr(module, "__file__", None) or "").replace("\\", "/")
+        if path.endswith("FoleyExtension/refmod_nodes.py"):
+            return module
+    return None
+
+
+def _parse_refmods(selection):
+    rm = _refmod_nodes()
+    if rm is not None:
+        return rm.parse_selection(selection)
+    if not selection or not str(selection).strip():
+        return []
+    rows = selection if isinstance(selection, list) else (
+        json.loads(selection) if str(selection).lstrip().startswith("[")
+        else [s.strip() for s in str(selection).splitlines() if s.strip()])
+    active = []
+    for slot, row in enumerate(rows, 1):
+        row = {"file": row} if isinstance(row, str) else row
+        if not isinstance(row, dict) or not row.get("enabled", True) or not row.get("file"):
+            continue
+        weight = float(row.get("strength", 1))
+        if not math.isfinite(weight) or not 0 <= weight <= 1:
+            raise ValueError(f"RefMod row {slot}: strength must be between 0 and 1.")
+        if weight == 0:
+            continue
+        name = str(row["file"]).strip().replace("\\", "/")
+        if not name.lower().endswith(".safetensors"):
+            name += ".safetensors"
+        comp = str(row.get("components", "all")).lower()
+        if comp not in ("all", "visual", "audio"):
+            raise ValueError(f"RefMod row {slot}: components must be all, visual, or audio.")
+        active.append({**row, "file": name, "strength": weight, "components": comp, "slot": row.get("slot", slot)})
+    return active
+
+
+def _resolve_refmod(name):
+    rm = _refmod_nodes()
+    if rm is not None:
+        return str(rm.resolve_refmod(name))
+    path = rt.find_model("refmods", name)
+    if path is None:
+        raise FileNotFoundError(f"RefMod '{name}' was not found. Put it in models/refmods and refresh the library.")
+    return path
+
+
+def prepare_refmods(selection, prompt, counts, work, files):
+    """Turn RefMod rows into Tela --refmod specs, :prompt preview refs (0 ms VAE encode, so Qwen3-VL sees <Picture N>
+    for embedded previews like ComfyUI's RefModClip) and rewritten @refmodN prompt tokens."""
+    rows = _parse_refmods(selection)
+    if not rows:
+        return prompt, [], []
+    from pathlib import Path
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    rm = _refmod_nodes()
+    counts = {"image": int(counts.get("image", 0)), "video": int(counts.get("video", 0)), "audio": int(counts.get("audio", 0))}
+    specs, prompt_refs, slot_labels = [], [], {}
+    for idx, row in enumerate(rows):
+        path = _resolve_refmod(row["file"])
+        with safe_open(path, framework="pt", device="cpu") as sf:
+            hdr = sf.metadata() or {}
+            if rm is not None:
+                meta, members = rm.read_metadata(Path(path), hdr)
+            else:
+                raw = hdr.get("refmod_meta") or hdr.get("audio_refmod_meta")
+                if not raw:
+                    sidecar = os.path.splitext(path)[0] + ".json"
+                    raw = open(sidecar, encoding="utf-8").read() if os.path.isfile(sidecar) else None
+                meta = json.loads(raw) if raw else None
+                if not isinstance(meta, dict):
+                    raise ValueError(f"'{os.path.basename(path)}' has no RefMod metadata.")
+                members = meta.get("members") if meta.get("kind") == "bundle" else [meta]
+            bundle = meta.get("kind") == "bundle"
+            comp = row["components"]
+            kept = [(i, m) for i, m in enumerate(members)
+                    if comp == "all" or (comp == "audio") == (m["kind"] == "audio")]
+            if not kept:
+                continue
+            source = path
+            if len(kept) < len(members):
+                # Tela's --refmod takes no visual/audio filter, so write a filtered v5 bundle into work for this run.
+                tensors, kept_meta = {}, []
+                for new_i, (orig_i, member) in enumerate(kept):
+                    tensors[f"ref_{new_i}"] = sf.get_tensor(f"ref_{orig_i}" if bundle else "latent")
+                    kept_meta.append(member)
+                source = os.path.join(work, f"{os.path.basename(work)}_rm{idx}.safetensors")
+                save_file(tensors, source, metadata={"refmod_meta": json.dumps({
+                    "_format_version": 5, "kind": "bundle", "name": meta.get("name", os.path.basename(path)),
+                    "members": kept_meta})})
+                flat = os.path.basename(source)
+            else:
+                # tela serve accepts only bare model identifiers (no path separators) for refmod over HTTP
+                flat = re.sub(r"[^A-Za-z0-9._-]+", "_", row["file"])
+                if flat in files and os.path.abspath(files[flat]) != os.path.abspath(source):
+                    flat = f"rm{idx}_{flat}"
+            files[flat] = source
+            strength = float(row["strength"])
+            specs.append(flat if strength >= 1.0 else f"{flat}:{strength:g}")
+            keys = set(sf.keys())
+            for orig_i, member in kept:
+                kind = member["kind"]
+                preview_key = f"ref_{orig_i}_enc_0" if bundle else "enc_0"
+                if kind != "audio" and preview_key in keys:
+                    preview = os.path.join(work, f"refmod_{idx}_{orig_i}.jpg")
+                    with open(preview, "wb") as out_f:
+                        out_f.write(sf.get_tensor(preview_key).numpy().tobytes())
+                    counts["image"] += 1
+                    prompt_refs.append(preview + ":prompt")
+                    label = f"<Picture {counts['image']}>"
+                else:
+                    counts[kind] += 1
+                    label = f"<{REFMOD_LABELS[kind]} {counts[kind]}>"
+                slot_labels.setdefault(row["slot"], []).append(label)
+
+    def replace(match):
+        slot = int(match.group(1))
+        if slot not in slot_labels:
+            raise ValueError(f"@refmod{slot} has no enabled reference. Enable that row or remove its prompt token.")
+        return " and ".join(slot_labels[slot])
+
+    return re.sub(r"(?<![\w@])@refmod\s*(\d+)(?!\w)", replace, prompt or "", flags=re.I), specs, prompt_refs
+
+
 def ffmpeg():
     return os.environ.get("FFMPEG") or "ffmpeg"
 
@@ -281,9 +411,7 @@ def pack_plan(pack, width, height, length, ref_image_size, prompt_override, cont
     prompt = pack.get("prompt") or ""
     if prompt_override is not None and str(prompt_override).strip():
         prompt = str(prompt_override)
-    if pack.get("refmods"):
-        raise ValueError("RefMods (@refmod) are precomputed ComfyUI latents and cannot run on Tela. Turn off 'Use Tela H3 engine' "
-                         "for this run or remove the RefMods.")
+    refmod_rows = _parse_refmods(pack.get("refmods"))
     continuation, context, context_audio = split_continuation(continuation)
     if context > 1:
         context = g._continuation_context_frame_count(context)
@@ -300,10 +428,11 @@ def pack_plan(pack, width, height, length, ref_image_size, prompt_override, cont
             raise ValueError(f"The generated video must be longer than its {context}-frame continuation context. Increase "
                              "the duration or choose a shorter context.")
         extend, continuation = {"frames": continuation, "audio": context_audio}, None
-    has_refs = any(pack.get(kind) for kind in ("images", "videos", "audios"))
+    has_refs = bool(refmod_rows) or any(pack.get(kind) for kind in ("images", "videos", "audios"))
     if last_frame is not None and has_refs:
         raise ValueError("The last frame works with text or a first frame (FL2VA), not with image, video or audio references.")
-    plan = {"route": "fl2va", "refs": [], "first_frame": None, "last_frame": last_frame, "guide_video": False, "extend": extend}
+    plan = {"route": "fl2va", "refs": [], "refmods": [], "refmod_files": {}, "first_frame": None,
+            "last_frame": last_frame, "guide_video": False, "extend": extend}
     if not has_refs and raw_without_refs and not pack.get("batch") and not init_video:
         # the presets' normal route (no references, no folder batch, no init video) sends the prompt as typed, with the
         # start image as the first frame (MiniMaxH3ImageToVideo's first_frame) and the end image as the last
@@ -356,7 +485,13 @@ def pack_plan(pack, width, height, length, ref_image_size, prompt_override, cont
         refs.insert(len(images), f"{write_png(image, os.path.join(work, 'continuation.png'))}:{fw}x{fh}")
         translated = (f"At 0.00 seconds, <Picture {number}> is the exact starting frame. "
                       "Continue its action and camera motion seamlessly.\n\n" + translated)
-    plan.update(route="ref2va", prompt=translated, refs=refs, guide_video=bool(specs))
+    refmod_files = {}
+    counts = {"image": len(images) + (1 if continuation is not None else 0),
+              "video": len(videos), "audio": len(audios) + videos_with_audio}
+    translated, refmod_specs, refmod_prompt_refs = prepare_refmods(refmod_rows, translated, counts, work, refmod_files)
+    refs.extend(refmod_prompt_refs)
+    plan.update(route="ref2va", prompt=translated, refs=refs, refmods=refmod_specs, refmod_files=refmod_files,
+                guide_video=bool(specs))
     return plan
 
 
@@ -453,6 +588,8 @@ class SECoursesTelaH3:
                 "A first or last frame whose size differs from width x height, fitted before Tela sees it. comfyui: as the "
                 "presets' ComfyUI branch (MiniMaxH3ImageToVideo: first frame stretched, last frame cover-cropped). swarmui: as "
                 "SwarmUI's keyframes node (both stretched). tela: passed as is (Tela fits it itself).")}),
+            "refmods": ("STRING", {"multiline": True, "default": "", "tooltip": (
+                "Optional RefMods (JSON list from MiniMax H3 RefMods or one filename per line). Gallery packs carry their own.")}),
         }}
 
     RETURN_TYPES = ("VIDEO", "IMAGE", "AUDIO", "STRING")
@@ -480,7 +617,7 @@ class SECoursesTelaH3:
                lora_mode="auto", extra_loras="",
                quant="auto", image_size_mode="Auto", image_vae="official", init_video=None, genjutsu_method="",
                genjutsu_background="", window_frames=0, window_overlap=39, window_blend="auto", vram_budget=VRAM_CHOICES[0],
-               after_render="keep warm", extra_server_args="", decode_frames=False, keyframe_fit="comfyui"):  # noqa: C901
+               after_render="keep warm", extra_server_args="", decode_frames=False, keyframe_fit="comfyui", refmods=""):  # noqa: C901
         import comfy.model_management as mm
 
         # inputs and the output live under the server's working folder and reach Tela as relative paths
@@ -510,7 +647,9 @@ class SECoursesTelaH3:
                     has_init_video = gallery()._init_video_path(init_video) is not None
                 except Exception:  # noqa: BLE001
                     has_init_video = bool(init_video)
-            plan = pack_plan(references, width, height, frames, ref_image_size, prompt, continuation_frame, last_frame, work,
+            pack = references if not (refmods and str(refmods).strip()) else {
+                **references, "refmods": _parse_refmods(references.get("refmods")) + _parse_refmods(refmods)}
+            plan = pack_plan(pack, width, height, frames, ref_image_size, prompt, continuation_frame, last_frame, work,
                              raw_without_refs=prompt_rules == "raw without references", init_video=has_init_video)
         else:
             refs = tela_refs_files(tela_refs, work)
@@ -522,10 +661,17 @@ class SECoursesTelaH3:
                 first = first_frame
             elif first is not None and context > 1:
                 extend, first = {"frames": first, "audio": context_audio}, None
+            refmod_files = {}
+            is_vid = lambda r: split_ref(r)[0].lower().endswith(VIDEO_EXTENSIONS)
+            counts = {"image": sum(not _is_audio(r) and not is_vid(r) for r in refs),
+                      "video": sum(is_vid(r) for r in refs),
+                      "audio": sum(_is_audio(r) for r in refs)}
+            prompt_out, refmod_specs, refmod_prompt_refs = prepare_refmods(refmods, prompt, counts, work, refmod_files)
+            refs.extend(refmod_prompt_refs)
             visual = [r for r in refs if not _is_audio(r)]
-            plan = {"route": "ref2va" if visual and first is None else "fl2va", "prompt": prompt, "refs": refs,
-                    "first_frame": first, "last_frame": last_frame, "extend": extend,
-                    "guide_video": any(split_ref(r)[0].lower().endswith(VIDEO_EXTENSIONS) for r in refs)}
+            plan = {"route": "ref2va" if refmod_specs or (visual and first is None) else "fl2va", "prompt": prompt_out,
+                    "refs": refs, "refmods": refmod_specs, "refmod_files": refmod_files, "first_frame": first,
+                    "last_frame": last_frame, "extend": extend, "guide_video": any(is_vid(r) for r in refs)}
         ref2va = plan["route"] == "ref2va"
         dit_name = ref2va_checkpoint if ref2va else checkpoint
         dit = rt.find_model("diffusion_models", dit_name)
@@ -539,6 +685,8 @@ class SECoursesTelaH3:
         lora_flags, lora_report = lora_args(ref2va_speed_lora if ref2va else speed_lora, speed_lora_strength,
                                             lora_mode, lora_stack, "\n".join(task + [extra_loras or ""]), lora_files)
         extra = {"diffusion_models": {os.path.basename(dit): dit}, "loras": lora_files}
+        if plan.get("refmod_files"):
+            extra["refmods"] = dict(plan["refmod_files"])
         view = rt.model_view(image_mode=image_mode and image_checkpoint, extra=extra)
         args = ["--models", os.path.relpath(view, rt.io_dir()).replace("\\", "/"), "--checkpoint", os.path.basename(dit),
                 "--quant", f"dit={quant}", *lora_flags, "--spark", "on" if spark else "off", "--preload-codecs", "on",
@@ -604,6 +752,8 @@ class SECoursesTelaH3:
                 body["extend"] = extend_arg(plan["extend"], body["audio"], work)
         if refs:
             body["refs"] = [self._ref(r, work) for r in refs]
+        if plan.get("refmods"):
+            body["refmod"] = list(plan["refmods"])
 
         # ComfyUI's own models leave the GPU first; the Tela server is the only H3 engine on it while this runs
         _TELA_UNLOAD_GUARD[0] = True

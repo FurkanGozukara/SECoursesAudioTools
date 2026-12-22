@@ -105,7 +105,10 @@ When every word is there but the sentence begins again, the part simply ends in 
 twice, the video gets shorter by those chunks and the next part starts from a quiet picture. Only a repeat without a pause before
 it is made again.
 
-When nothing is missing or repeated, the video is exactly the one you get without the check. Whisper waits in system RAM and
+The video ends 0.6 s after its last word: later Realita opens the mouth for a sentence that never comes. A silence of more than 2 s
+at the end is what the script asked for and stays.
+
+When nothing is missing or repeated, the video is exactly the one you get without the check, up to its end. Whisper waits in system RAM and
 visits the GPU in two halves of less than 2 GB. The report and the console show which parts were made again or ended earlier and
 which words are still missing (`word_check`: `made_again`, `shortened` in chunks, `lost`, `added`).
 

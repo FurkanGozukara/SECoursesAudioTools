@@ -23,6 +23,8 @@ LONGEST = 29.0          # seconds Whisper hears at once
 NO_SPACES = ("zh", "yue", "ja", "th", "lo", "km", "my")
 UNLIKELY = 0.003        # words that are there, also numbers written as digits, stay above it
 CERTAIN = 0.3           # a word that is missing in the transcript is there after all when it is that likely (small words between others)
+END_REST = 0.6     # seconds the video goes on after its last word
+LONG_END = 2.0     # a longer silence at the end is wanted
 UNLIKELY_SIGN = 0.1     # scripts without spaces: characters that are there are close to 1
 ALIKE = 0.6             # names and unusual words are often spelled in another way
 MOVE_ROOM = 2 * 1024 ** 3
@@ -87,18 +89,17 @@ def added_words(expected, heard, spaces=True):
     return (" " if spaces else "").join(rest) if spaces or len(rest) > 1 else ""
 
 
-def quiet_border(speech, end, step, count):
-    """How many of the `count` steps (of `step` seconds) of a part to keep, so that it ends in the pause after its last word.
+def pause_after(speech, end):
+    """The silence after the last word: (its start, the time the voice begins again or None), in seconds. None: other sound hides it.
 
-    The next part starts from the last step alone. When a word is on its way there, the next part loses its own first words.
-    speech: the sound of the part (16 kHz), end: the time of the last word. count: it ends in silence; 0: no border lies in a pause."""
+    speech: the sound of the part (16 kHz), end: the time of the last word."""
     frame = 320  # 20 ms
     level = speech[:len(speech) // frame * frame].reshape(-1, frame).float().square().mean(dim=-1).sqrt()
     if len(level) < 10:
-        return count
+        return None
     limit = 0.1 * float(torch.quantile(level, 0.9))
     if float(torch.quantile(level, 0.05)) > 0.5 * limit:
-        return count  # sound behind the voice: pauses cannot be told
+        return None  # sound behind the voice: pauses cannot be told
     loud = (level > limit).tolist()
     at = min(len(loud), max(0, round((end - 0.15) * 50)))
     while at < len(loud) and any(loud[at:at + 5]):  # the last word fades out
@@ -106,10 +107,32 @@ def quiet_border(speech, end, step, count):
     quiet = at
     while at < len(loud) and sum(loud[at:at + 5]) < 4:
         at += 1
-    if at == len(loud):
-        return count if quiet < at else 0
-    keep = int((at / 50 + 0.02) / step)
-    return keep if 0 < keep and keep * step >= quiet / 50 else 0
+    return quiet / 50, at / 50 if at < len(loud) else None
+
+
+def quiet_border(speech, end, step, count):
+    """How many of the `count` steps (of `step` seconds) of a part to keep, so that it ends in the pause after its last word.
+
+    The next part starts from the last step alone. When a word is on its way there, the next part loses its own first words.
+    count: it ends in silence; 0: no border lies in a pause."""
+    pause = pause_after(speech, end)
+    if pause is None:
+        return count
+    quiet, again = pause
+    if again is None:
+        return count if quiet < len(speech) // 320 / 50 else 0
+    keep = int((again + 0.02) / step)
+    return keep if 0 < keep and keep * step >= quiet else 0
+
+
+def closing(speech, end):
+    """How many seconds of the last part to keep: its words and a short rest. Later the mouth opens for a sentence that never comes.
+    A long silence is what the script asked for and stays."""
+    total, pause = len(speech) / 16000, pause_after(speech, end)
+    if pause is None or pause[1] is None and total - pause[0] > LONG_END:
+        return total
+    quiet, again = pause
+    return min(total, quiet + END_REST, total if again is None else max(quiet, again - 0.1))
 
 
 @contextlib.contextmanager

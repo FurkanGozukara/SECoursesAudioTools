@@ -353,6 +353,15 @@ class RealitaTests(unittest.TestCase):
         self.assertTrue(seen["always"] == seen["anchor"] == seen["segment"])  # the picture is the same for all
         self.assertEqual(rn.HEARING[0], "segment")
 
+    def test_video_ends_shortly_after_its_last_word(self):
+        voice = lambda *spans: torch.cat([(torch.randn(round(16000 * t)) * (0.2 if on else 0.0002)) for on, t in spans])  # noqa: E731
+        torch.manual_seed(1)
+        self.assertAlmostEqual(ww.closing(voice((1, 3), (0, 1.4)), 3.0), 3.6, delta=0.05)
+        self.assertAlmostEqual(ww.closing(voice((1, 3), (0, 0.5)), 3.0), 3.5, delta=0.01)  # nothing to cut
+        self.assertAlmostEqual(ww.closing(voice((1, 3), (0, 0.4), (1, 0.6)), 3.0), 3.3, delta=0.1)  # before the voice begins again
+        self.assertAlmostEqual(ww.closing(voice((1, 3), (0, 4)), 3.0), 7.0, delta=0.01)  # a silence the script asked for
+        self.assertAlmostEqual(ww.closing(torch.randn(80000) * 0.1, 3.0), 5.0, delta=0.01)  # sound behind the voice
+
     def test_plan_without_the_end_of_a_part(self):
         frames = 20 * 17 + 5
         plan = rs.StreamPlan(rs.video_latents(frames), 4, 4, rs.audio_latents(frames), [0, 7, 13])

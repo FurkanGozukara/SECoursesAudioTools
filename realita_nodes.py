@@ -471,7 +471,7 @@ class SERealitaSampler:
         panels = preview_ids(prompt, unique_id)
         run = rs.RealitaRun(model, plan, lat_h, lat_w, history_type, not on_gpu)
         tape, sound = rs.LatentTape(), []
-        writer = checker = None
+        writer = checker = last_frame = None
         words = [realita_words.spoken_words(motion) for _, motion in cond["segments"][:len(starts)]]
         checked = {"parts": 0, "made_again": 0, "lost": {}, "added": {}, "shortened": 0, "seconds": 0.0}
         try:
@@ -516,7 +516,7 @@ class SERealitaSampler:
                     while True:
                         plan.sound_from = HEARING[len(tries)]
                         made = make_part(first, stop)
-                        t1, lost, added, open_end = time.perf_counter(), [], "", False
+                        t1, lost, added, open_end, last_frame = time.perf_counter(), [], "", False, None
                         try:
                             before = sound[-1:]  # the decoder needs some sound before the part
                             wave = decode_audio(audio_vae, torch.cat(before + [audio for _, audio in made], dim=-1))[:, sum(a.shape[-1] for a in before) * HOP:]
@@ -530,6 +530,11 @@ class SERealitaSampler:
                                     made = made[:keep]
                                 if keep:
                                     added = ""
+                            elif end and stop == len(plan):  # the video ends shortly after its last word, before the mouth opens again
+                                kept = realita_words.closing(speech, end)
+                                last_frame = first * rs.CHUNK_FRAMES + round(kept * rs.FPS)
+                                if kept < len(speech) / 16000:
+                                    added = ""
                         except mm.InterruptProcessingException:
                             raise
                         except Exception as error:  # the video is worth more than its check
@@ -538,14 +543,14 @@ class SERealitaSampler:
                         mm.load_models_gpu([model], memory_required=working)  # what had to make room comes back
                         checked["seconds"] += time.perf_counter() - t1
                         done = not (lost or added or open_end) or len(tries) == WORD_REPEATS
-                        tries.append((lost, added, made, generator.get_state(), sum(len(word) for word in lost) + len(added) + 3 * open_end, plan.sound_from))
+                        tries.append((lost, added, made, generator.get_state(), sum(len(word) for word in lost) + len(added) + 3 * open_end, plan.sound_from, last_frame))
                         if lost or added or open_end:
                             faults = "; ".join(filter(None, (lost and f"not heard: {', '.join(lost)}", added and f"said too much: {added}", open_end and "no pause at the end")))
                             print(f"{LOG} part {part + 1}: {faults}{'' if done else ' - made again'}", flush=True)
                         if done:
                             break
                         run.restore(state)
-                    lost, added, best, after, _, plan.sound_from = min(tries, key=lambda t: t[4])
+                    lost, added, best, after, _, plan.sound_from, last_frame = min(tries, key=lambda t: t[4])
                     cut = stop - first - len(best)
                     if cut:
                         plan.shorten(part, cut)
@@ -573,7 +578,7 @@ class SERealitaSampler:
                     tape.push(video)
                     if driving is None:
                         sound.append(audio)
-            saved_frames -= checked["shortened"] * rs.CHUNK_FRAMES
+            saved_frames = min(saved_frames - checked["shortened"] * rs.CHUNK_FRAMES, last_frame or saved_frames)
             if cuda:
                 torch.cuda.synchronize(device)
             sample_seconds = time.perf_counter() - t0

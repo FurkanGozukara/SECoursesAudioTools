@@ -51,6 +51,8 @@ class RealitaTests(unittest.TestCase):
     def test_a_script_list_is_recognised_in_any_layout(self):
         self.assertTrue(rn.is_script('[\n  {"global_text": "x", "segments": []}]'))
         self.assertFalse(rn.is_script("[nods] Hello there."))
+        self.assertTrue(rn.is_script('[{"end_frame": 84, "motion_text": "He speaks."}]'))  # incomplete: a clear error, never spoken words
+        self.assertFalse(rn.is_script(None))
 
     def test_history_is_locked_without_comfy_pinning_within_the_ram_limit(self):
         """--disable-pinned-memory: the block is locked by us, stops at the RAM limit and is released again."""
@@ -278,7 +280,7 @@ class RealitaTests(unittest.TestCase):
     def test_word_check_tells_lost_words_from_other_spellings(self):
         def lost(expected, heard, low=(), spaces=True):
             words = expected.split() if spaces else list(expected)
-            return ww.lost_words([(word, 0.0001 if word.strip(".,:?!") in low else 0.5) for word in words], heard, spaces)
+            return [word for word, _ in ww.lost_words([(word, 0.0001 if word.strip(".,:?!") in low else 0.5) for word in words], heard, spaces)]
 
         text = "Our planner puts every task, every deadline and every person on one page."
         self.assertEqual(lost(text, text), [])
@@ -290,7 +292,11 @@ class RealitaTests(unittest.TestCase):
         self.assertEqual(lost("I am Furkan Gözükara today", "I am Furkan Gazakara today", ["Gözükara"]), [])
         self.assertEqual(lost("Merhaba, bugün çok güzel", "merhaba bugun cok güzel", ["bugün", "çok"]), [])
         self.assertEqual(lost("只要认准北方就不会迷路", "就不会迷方", "只要认准北方路", False), ["只要认准北方"])
-        self.assertEqual(ww.lost_words([("我", 0.96), ("接着", 0.99), ("写", 0.93), ("她", 0.05), ("敲", 0.76), ("门", 0.62)], "我接着写", False), ["她敲门"])
+        self.assertEqual(ww.lost_words([("我", 0.96), ("接着", 0.99), ("写", 0.93), ("她", 0.05), ("敲", 0.76), ("门", 0.62)], "我接着写", False), [("她敲门", "")])
+        # what was heard in the place of a single word tells another spelling from a word that is not there
+        name = [("Ask", 0.9), ("Nguyen", 0.0001), ("today", 0.9)]
+        self.assertEqual(ww.lost_words(name, "Ask when today"), [("Nguyen", "when")])
+        self.assertEqual(ww.lost_words(name, "Ask today"), [("Nguyen", "")])
         self.assertEqual(lost("北极星在右舷我们正朝西航行", "北极星在右线我们正朝西航行", "舷", False), [])
         self.assertEqual(ww.spoken_words("He nods. <S1> says <d>[Polish] Dzień dobry.</d> then <d>[Polish] Tak.</d>"), ("Dzień dobry. Tak.", "Polish"))
         self.assertEqual(ww.spoken_words("<Subject 1> stays silent."), ("", "English"))

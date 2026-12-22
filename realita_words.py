@@ -40,12 +40,13 @@ def plain(text):
 
 
 def lost_words(expected, heard, spaces=True):
-    """Expected words that were not heard. expected: [(word, probability)] in order; heard: the transcript."""
+    """[(word, instead)] of the expected words that were not heard; instead: what was heard in the place of a single word.
+    expected: [(word, probability)] in order; heard: the transcript."""
     if not spaces:
         signs = [(sign, p) for word, p in expected for sign in plain(word)]
         blocks = difflib.SequenceMatcher(None, [s for s, _ in signs], list(plain(heard)), autojunk=False).get_opcodes()
         # one wrong character is another spelling of the same sound
-        return ["".join(s for s, _ in signs[a:b]) for kind, a, b, _, _ in blocks if kind in ("delete", "replace") and b - a > 1 and min(p for _, p in signs[a:b]) < UNLIKELY_SIGN]
+        return [("".join(s for s, _ in signs[a:b]), "") for kind, a, b, _, _ in blocks if kind in ("delete", "replace") and b - a > 1 and min(p for _, p in signs[a:b]) < UNLIKELY_SIGN]
     words = [plain(word) for word, _ in expected]
     said = [w for w in map(plain, re.split(r"[\s\-\u2013\u2014]+", heard)) if w]
     lost = []
@@ -60,7 +61,7 @@ def lost_words(expected, heard, spaces=True):
             if not word or any(s.isdigit() for s in word) or expected[i][1] >= UNLIKELY or word in "".join(there):
                 continue
             if not any(difflib.SequenceMatcher(None, word, w, autojunk=False).ratio() >= ALIKE for w in there):
-                lost.append(expected[i][0].strip())
+                lost.append((expected[i][0].strip(), " ".join(there) if b - a == 1 else ""))
     return lost
 
 
@@ -87,6 +88,7 @@ class WordCheck:
 
     def __init__(self, path, device):
         self.device = device
+        self.spellings = set()
         self.dtype = torch.float32 if device.type == "cpu" else torch.float16
         self.model, self.tokenizer, self.extractor, self.settings = load_whisper(path)
         if self.dtype == torch.float32:
@@ -137,7 +139,10 @@ class WordCheck:
                 return []
             ids = model.generate(encoder_outputs=BaseModelOutput(last_hidden_state=encoded), language=code, task="transcribe", return_timestamps=False, do_sample=False)
         heard = self.tokenizer.decode([t for t in ids[0].tolist() if t < settings["decoder_start_token_id"] - 1])
-        return lost_words(expected, heard, spaces)
+        # the same other word again, with other noise: that is how Whisper writes this word (a name)
+        lost = [pair for pair in lost_words(expected, heard, spaces) if pair not in self.spellings]
+        self.spellings.update((word, instead) for word, instead in lost if instead)
+        return [word for word, _ in lost]
 
     def close(self):
         self.model = None

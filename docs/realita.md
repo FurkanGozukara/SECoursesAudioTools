@@ -87,8 +87,9 @@ Realita sometimes leaves out or garbles a word when it makes the speech itself, 
 weights. A recording is not affected: there the words are already in the sound.
 
 With `check_words` Whisper reads the sound of every finished part against its words. A word counts as lost only when Whisper
-neither writes it nor finds it likely at its place, so a name in another spelling or "ten" written as 10 passes. The sampler
-then goes back to the start of that part and makes it again with other noise, at most two times, and keeps the best try. When
+neither writes it nor finds it likely at its place, so a name in another spelling or "ten" written as 10 passes; the same other
+spelling twice also passes, because then Whisper writes that name so. The sampler
+then goes back to the start of that part and makes it again with other noise, at most four times, and keeps the best try. When
 nothing is missing, the video is exactly the one you get without the check. Whisper waits in system RAM and visits the GPU in
 two halves of less than 2 GB. The report and the console show which parts were made again and which words are still missing.
 

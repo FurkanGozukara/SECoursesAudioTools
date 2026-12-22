@@ -42,7 +42,7 @@ AUDIO_WINDOW = 600    # latents (15 s) the driving audio encoder sees, ending at
 AUDIO_CONTEXT = 24    # latents on both sides of a decoded sound window
 AUDIO_DECODE = 800    # latents (20 s) decoded at once
 REFERENCE_SEED = 42
-WORD_REPEATS = 2      # how often a part that lost words is made again
+WORD_REPEATS = 4      # how often a part that lost words is made again
 MODES = ["Realita speaks the script", "speak in the voice of the audio", "lip-sync to the audio"]
 SHAPES = ["exact width x height", "follow the photo"]
 MODE_NAMES = {MODES[0]: "Ref2VA", MODES[1]: "RefA2VA", MODES[2]: "RefA2V"}
@@ -60,11 +60,11 @@ def parse_script(text):
     try:
         data = json.loads(text)
     except json.JSONDecodeError as error:
-        raise ValueError(f"Realita needs a script in its JSON format (use the Realita Script node): {error}") from None
+        raise ValueError(f"This looks like a Realita script in JSON, but it cannot be read: {error}. For normal use write only the words to say.") from None
     if isinstance(data, list) and len(data) == 1:
         data = data[0]
     if not isinstance(data, dict) or not str(data.get("global_text", "")).strip() or not data.get("segments"):
-        raise ValueError('A Realita script needs "global_text" and at least one entry in "segments".')
+        raise ValueError('A Realita script in JSON needs "global_text" and at least one entry in "segments". For normal use write only the words to say.')
     segments, previous = [], -1
     scale = rs.FPS / float(data.get("fps") or rs.FPS)
     for index, segment in enumerate(data["segments"]):
@@ -77,7 +77,8 @@ def parse_script(text):
 
 
 def is_script(text):
-    return bool(re.match(r"\s*(\{|\[\s*\{)", text or "")) and '"segments"' in text
+    text = text or ""
+    return bool(re.match(r'\s*(\[\s*)?\{\s*"', text) or (re.match(r"\s*(\[\s*)?\{", text) and '"segments"' in text))
 
 
 def segment_chunks(segments):
@@ -377,7 +378,7 @@ class SERealitaSampler:
             "filename_prefix": ("STRING", {"default": "video/Realita/Realita"}),
         }, "optional": {
             "check_words": ("BOOLEAN", {"default": True, "label_on": "ON: a part that lost words is made again (best)", "label_off": "OFF: every part is made once",
-                                        "tooltip": "When Realita speaks: Whisper listens to every finished part. If words are missing, the part is made again, up to two times."}),
+                                        "tooltip": "When Realita speaks: Whisper listens to every finished part. If words are missing, the part is made again, up to four times."}),
             "whisper_name": (folder_paths.get_filename_list("audio_encoders"), {"default": DEFAULT_WHISPER, "tooltip": "Full Whisper large-v3 file for the word check."}),
         }, "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT"}}
 
@@ -523,8 +524,7 @@ class SERealitaSampler:
                             checker = None
                         mm.load_models_gpu([model], memory_required=working)  # what had to make room comes back
                         checked["seconds"] += time.perf_counter() - t1
-                        # the same single word twice: Whisper spells it in another way
-                        done = not lost or len(tries) == WORD_REPEATS or (len(lost) == 1 and any(lost == other[0] for other in tries))
+                        done = not lost or len(tries) == WORD_REPEATS
                         tries.append((lost, made, generator.get_state()))
                         if lost:
                             print(f"{LOG} part {part + 1}: not heard: {', '.join(lost)}{'' if done else ' - made again'}", flush=True)

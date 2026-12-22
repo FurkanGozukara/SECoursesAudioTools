@@ -42,6 +42,14 @@ const PROFILES = {
         button: "+ Add reference images",
         keep: ["match_batch_init_media"],
     },
+    // SenseNova Realita: SERealitaScript (prompt box + optional photo + folder batches)
+    realita: {
+        hint: "The photo goes in 2. PHOTO (or add it here). + Prompt makes one video per prompt. A folder batch pairs name.txt with name.png/jpg and name.wav/mp3.",
+        empty: "Optional photo (instead of 2. PHOTO): drop, paste or + Add.",
+        counter: count => `${count} photo${count === 1 ? "" : "s"} (the first one is used)`,
+        button: "+ Add photo",
+        keep: ["match_batch_init_media"],
+    },
     // Viggle Remake: SEViggleRemakePlan (@video1 = the clip to remake, @image1..@image4 = the new characters)
     viggle_remake: {
         hint: "Add your video (@video1; trim it with ✂ Load + trim) and photos of the new characters (@image1 to @image4). Then write who becomes whom, e.g. 'Elon Musk (@image1) replaces the man in the dark blazer'. For a video edit, write the change.",

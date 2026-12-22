@@ -1,0 +1,241 @@
+"""CPU checks for the Realita script format, chunk layout, picture policy, sound windows and the memory plan."""
+import json
+import math
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+from PIL import Image
+
+from custom_nodes.SECoursesAudioTools import realita_nodes as rn
+from custom_nodes.SECoursesAudioTools import realita_script as rw
+from custom_nodes.SECoursesAudioTools import realita_stream as rs
+
+GB = 1024 ** 3
+
+
+class FakeAudioVAE:
+    """One latent per 800 samples: the mean of the samples, so windows can be checked exactly."""
+
+    def __init__(self):
+        self.windows = []
+
+    def encode(self, waveform):  # [B, L, 2]
+        self.windows.append(tuple(waveform.shape))
+        z = waveform.movedim(-1, 1).reshape(waveform.shape[0], 2, -1, 800).mean(-1)
+        return z[:, None].expand(-1, 32, -1, -1)
+
+    def decode(self, z):  # [B, 32, 2, T] -> [B, L, 2]
+        self.windows.append(tuple(z.shape))
+        return z[:, 0].repeat_interleave(800, dim=-1).movedim(1, -1)
+
+
+class RealitaTests(unittest.TestCase):
+    def test_language_ignores_directions_and_follows_the_script_of_each_part(self):
+        self.assertEqual(rw.detect_language("[leans forward and raises his hand to the camera] Merhaba, hoş geldiniz."), "Turkish")
+        segments = rw.speech_segments("Let's count together now. [raises one finger] 一，二，三，四，五。 [nods] And that is all for today.", "English")
+        texts = [s["motion_text"] for s in rw.build_script("Ref2VA", segments, None, "English")["segments"]]
+        self.assertEqual([t.split("<d>[")[1].split("]")[0] for t in texts], ["English", "Chinese", "English"])
+        self.assertEqual(rw.part_language("東京", "Japanese"), "Japanese")
+
+    def test_a_part_starts_at_a_typed_time_and_keeps_every_direction(self):
+        words = [(i * 0.4, i * 0.4 + 0.35, f" word{i}") for i in range(75)]
+        for mark in (6.0, 12.0, 17.5, 21.3):
+            starts = [start for _, _, (start, _) in rw.audio_segments(words, 30.0, [mark])]
+            self.assertTrue(any(0 <= mark - s < rw.CHUNK_SECONDS for s in starts), (mark, starts))
+        self.assertTrue(all(c >= 4 for c, _, _ in rw.audio_segments(words, 30.0)[:-1]))
+
+    def test_a_script_list_is_recognised_in_any_layout(self):
+        self.assertTrue(rn.is_script('[\n  {"global_text": "x", "segments": []}]'))
+        self.assertFalse(rn.is_script("[nods] Hello there."))
+
+    def test_history_is_locked_without_comfy_pinning_within_the_ram_limit(self):
+        """--disable-pinned-memory: the block is locked by us, stops at the RAM limit and is released again."""
+        locked = []
+        runtime = SimpleNamespace(cudaHostRegister=lambda ptr, size, flags: locked.append(ptr) or 0,
+                                  cudaHostUnregister=lambda ptr: locked.remove(ptr) or 0)
+        blocks = [torch.empty(1024, dtype=torch.int8) for _ in range(4)]
+        ram = SimpleNamespace(total=100 * 1024 ** 3, available=4 * 1024 ** 3 + 2500)
+        with mock.patch.object(rs.mm, "MAX_PINNED_MEMORY", -1), mock.patch.object(torch.cuda, "cudart", lambda: runtime), \
+                mock.patch.object(rs.psutil, "virtual_memory", lambda: ram):
+            pinned = rs.pin_history(iter(blocks))
+            self.assertEqual(locked, [b.data_ptr() for b in blocks[:2]])
+            for unpin, t in pinned:
+                unpin(t)
+        self.assertEqual(locked, [])
+
+    def script(self, ends, **extra):
+        return json.dumps({"global_text": "a man", "segments": [{"end_frame": e, "motion_text": f"part {i}"} for i, e in enumerate(ends)], **extra})
+
+    def test_official_segment_ends_become_17_frame_chunks(self):
+        text, segments = rn.parse_script(self.script([84, 169, 259]))
+        self.assertEqual((text, [f for f, _ in segments]), ("a man", [85, 85, 90]))
+        self.assertEqual(rn.segment_chunks(segments), ([0, 5, 10], 15))
+        self.assertEqual([f for f, _ in rn.parse_script(self.script([104], fps=30))[1]], [84])
+
+    def test_bad_scripts_say_what_is_missing(self):
+        for text in ("hello", "{}", self.script([84, 84]), json.dumps({"global_text": "a", "segments": [{"end_frame": 84, "motion_text": " "}]})):
+            with self.assertRaises(ValueError):
+                rn.parse_script(text)
+
+    def test_lengths_cover_the_sound_and_have_no_limit(self):
+        for frames in (1, 22, 23, 1000, 24 * 60 * 30):
+            aligned = rs.align_frames(frames)
+            self.assertGreaterEqual(aligned, frames)
+            self.assertEqual(aligned % 17, 5)
+            chunks = rs.build_chunks(rs.video_latents(aligned), rs.audio_latents(aligned))
+            self.assertEqual(len(chunks), (aligned - 5) // 17 + 1)  # the 5 tail frames are a short chunk of their own
+            self.assertEqual({b - a for a, b, _, _ in chunks[:-1]} | {0}, {0, 5})
+            self.assertEqual(chunks[-1][1] - chunks[-1][0], 2)
+            self.assertEqual((chunks[0][0], chunks[0][2], chunks[-1][3]), (0, 0, rs.audio_latents(aligned)))
+            self.assertTrue(all(a[1] == b[0] and a[3] == b[2] for a, b in zip(chunks, chunks[1:])))
+
+    def test_picture_policy(self):
+        self.assertEqual(rn.prepare_picture(Image.new("RGB", (4000, 3000)), 1344, 768).size, (1184, 864))
+        self.assertEqual(rn.prepare_picture(Image.new("RGB", (640, 640)), 1344, 768).size, (640, 640))  # never enlarged
+        wide = rn.prepare_picture(Image.new("RGB", (3000, 300), (255, 255, 255)), 1344, 768)
+        self.assertLessEqual(wide.width, 4 * wide.height)
+        self.assertEqual((wide.width % 32, wide.height % 32, wide.getpixel((5, 0))), (0, 0, (0, 0, 0)))
+
+    def test_canvas_follows_the_photo(self):
+        self.assertEqual(rn.canvas(1344, 768), (1344, 768))
+        self.assertEqual(rn.canvas(1350, 760), (1344, 768))
+        for photo in ((4000, 3000), (3000, 4000), (1000, 1000), (1080, 1920), (900, 5000), (5000, 900)):
+            w, h = rn.canvas(1344, 768, photo)
+            ratio = min(max(photo[0] / photo[1], 9 / 16), 16 / 9)
+            self.assertEqual((w % 32, h % 32), (0, 0))
+            self.assertLess(abs(w * h / (1344 * 768) - 1), 0.05, photo)
+            self.assertLess(abs(w / h / ratio - 1), 0.06, photo)
+
+    def test_audio_use_reaches_the_encoder(self):
+        self.assertEqual(rn.SERealitaScript.RETURN_TYPES[3], rn.SERealitaEncode.INPUT_TYPES()["required"]["audio_use"][0])
+
+    def test_driving_sound_never_hears_the_future(self):
+        frames = rs.align_frames(24 * 40)
+        chunks = rs.build_chunks(rs.video_latents(frames), rs.audio_latents(frames))
+        total = chunks[-1][3]
+        wave = torch.arange(total, dtype=torch.float32).repeat_interleave(800)[None].expand(2, -1)
+        vae = FakeAudioVAE()
+        latents = rn.encode_driving_audio(vae, wave, chunks)
+        for (_, _, a0, a1), z in zip(chunks, latents):
+            self.assertTrue(torch.equal(z[0, 0, 0], torch.arange(a0, a1, dtype=torch.float32)))
+        self.assertTrue(all(length <= 600 * 800 and batch <= 4 for batch, length, _ in vae.windows))
+
+    def test_sound_decode_windows_join_without_gaps(self):
+        vae = FakeAudioVAE()
+        z = torch.arange(1950, dtype=torch.float32).expand(1, 32, 2, -1)
+        wave = rn.decode_audio(vae, z)
+        self.assertTrue(torch.equal(wave[0], torch.arange(1950, dtype=torch.float32).repeat_interleave(800)))
+        self.assertEqual([w[-1] for w in vae.windows], [824, 848, 374])
+
+    def test_history_goes_to_ram_before_the_weights_do(self):
+        plan = lambda total, place="auto": rn.plan_memory(total * GB, 20 * GB, 9 * GB, 4 * GB, place, GB)  # noqa: E731
+        self.assertEqual(plan(48), (True, True))
+        self.assertEqual(plan(32), (False, True))
+        self.assertEqual(plan(24), (False, False))
+        self.assertEqual(plan(32, "GPU"), (True, False))
+        self.assertEqual(plan(48, "system RAM"), (False, True))
+
+    DESC = {"SUBJECT": "man", "LOOK": "He faces the camera with short grey hair. A navy jacket.", "SCENE": "A bookcase is behind him.",
+            "LOWEST": "waist", "SHOT": "horizontal medium shot",
+            "FRAMING": "Horizontal medium shot, subject in the center, camera at eye level", "SHORT": "in a navy jacket at a wooden desk", "HANDS": "His hands rest on the desk.", "OTHERS": "none"}
+
+    def test_text_is_cut_at_sentences_and_nothing_is_lost(self):
+        text = ("Hello and welcome to this lesson. Today we look at how a camera sees light, why it matters, and how you can use it in your own work "
+                "without buying anything new at all. Ready? [points to the left] Then let us begin right now!")
+        segments = rw.speech_segments(text, "English")
+        self.assertEqual(" ".join(w for _, w, _ in segments).split(), text.replace("[points to the left] ", "").split())
+        self.assertEqual([d for _, _, d in segments if d], ["points to the left"])
+        for chunks, words, _ in segments:
+            self.assertLessEqual(rw.units(words, "English"), 10)
+            self.assertGreaterEqual(chunks * rw.CHUNK_SECONDS * 2.9 + 1, rw.units(words, "English"))
+        slow, fast = (sum(c for c, _, _ in rw.speech_segments(text, "English", s)) for s in ("slow", "fast"))
+        self.assertGreater(slow, fast)
+        with self.assertRaises(ValueError):
+            rw.speech_segments("  ", "English")
+
+    def test_speech_has_the_density_of_the_official_scripts(self):
+        """2.3 to 2.9 English words a second in every stretch: spare time becomes silence with an open mouth."""
+        text = ("Good morning, team. Please put on your safety glasses first. Check that the guard is closed, and tie back loose sleeves. "
+                "Never reach across a moving blade. Wait until it stops! Any questions? Ask me now. A question takes a minute, an accident takes a year. ") * 3
+        segments = rw.speech_segments(text, "English")
+        words = [rw.units(w, "English") for _, w, _ in segments]
+        for i in range(len(segments) - 5):
+            rate = sum(words[i:i + 6]) / (sum(c for c, _, _ in segments[i:i + 6]) * rw.CHUNK_SECONDS)
+            self.assertTrue(2.2 < rate < 3.0, (i, rate))
+        self.assertGreater(rw.speech_seconds("Afyonkarahisarlılaştıramadıklarımızdan mısınız", "Turkish"), rw.speech_seconds("Are you there", "English"))
+        self.assertGreater(rw.speech_seconds("1998", "English"), 1.0)
+
+    def test_the_photo_pose_is_only_the_start_and_busy_hands_get_no_gestures(self):
+        segments = [(5, "one two three", None)] * 40
+        free = json.dumps(rw.build_script("Ref2VA", segments, {**self.DESC, "HANDS": "His right hand is raised giving a thumbs-up gesture."}, level="lively"))
+        busy = json.dumps(rw.build_script("Ref2VA", segments, {**self.DESC, "HANDS": "His arms are crossed over his chest."}, level="lively"))
+        self.assertIn("Initially his right hand is raised", free)
+        self.assertRegex(free, r"right index finger|opens both hands")
+        self.assertNotRegex(busy, r"index finger|both hands|right hand|left hand")
+        self.assertIn("arms are crossed", busy)
+
+    def test_languages(self):
+        for text, language in (("Merhaba, bu videoda ne var ve nasıl çalışıyor", "Turkish"), ("这是一个测试，我们开始吧。", "Chinese"), ("これはテストです", "Japanese"),
+                               ("Hola, ¿cómo está usted? Es una prueba", "Spanish"), ("What is this?", "English"), ("Привет, как дела", "Russian"), ("12 345", "English")):
+            self.assertEqual(rw.detect_language(text), language, text)
+        segments = rw.speech_segments("这是一个很长的测试句子，我们想看看它在什么地方被切开，然后继续说下去，直到最后。", "Chinese")
+        self.assertGreater(len(segments), 1)
+        self.assertEqual("".join(w for _, w, _ in segments), "这是一个很长的测试句子，我们想看看它在什么地方被切开，然后继续说下去，直到最后。")
+
+    def test_recording_is_cut_at_pauses_and_covers_every_chunk(self):
+        words = [(i * 0.4 + (1.0 if i >= 10 else 0), i * 0.4 + 0.35 + (1.0 if i >= 10 else 0), f" w{i}" + ("." if i == 9 else "")) for i in range(60)]
+        seconds = 26.0
+        segments = rw.audio_segments(words, seconds)
+        self.assertEqual(sum(c for c, _, _ in segments), math.ceil((math.ceil(seconds * 24) - 5) / 17))
+        self.assertTrue(segments[0][1].endswith("w9."), segments[0])
+        self.assertEqual(" ".join(t for _, t, _ in segments).split(), "".join(w[2] for w in words).split())
+        self.assertTrue(all(2 <= c <= 7 for c, _, _ in segments))
+        self.assertEqual([c for c, _, _ in rw.audio_segments([], 0.4)], [1])
+
+    def test_whisper_windows_cut_in_the_silence(self):
+        sound = 0.2 * torch.sin(torch.arange(100 * 16000) * 0.1)
+        for pause in (20.0, 45.0, 66.0, 90.0):
+            sound[int(pause * 16000):int((pause + 0.6) * 16000)] = 0
+        windows = rw.speech_windows(sound)
+        self.assertEqual((windows[0][0], windows[-1][1]), (0, len(sound)))
+        for (a, b), (c, _) in zip(windows, windows[1:]):
+            self.assertEqual(b, c)
+            self.assertLess(float(sound[b - 800:b + 800].abs().max()), 1e-6)
+        self.assertTrue(all((b - a) / 16000 <= 29.1 for a, b in windows))
+        self.assertEqual(rw.speech_windows(torch.zeros(40 * 16000)), [])
+        self.assertEqual(rw.speech_windows(torch.zeros(0)), [])
+
+    def test_timed_directions(self):
+        self.assertEqual(rw.timed_directions("a calm teacher\n0:12 raises his right hand.\n75.5 - [smiles]\n3 men are behind him"),
+                         ("a calm teacher 3 men are behind him", [(12.0, "raises his right hand"), (75.5, "smiles")]))
+
+    def test_script_is_official_json_and_keeps_the_man_a_man(self):
+        for mode in ("Ref2VA", "RefA2VA", "RefA2V"):
+            segments = [(5, "Hello there.", None), (4, "Look at this.", "he raises his right hand"), (3, "", None)]
+            script = rw.build_script(mode, segments, self.DESC, "English", seed=3)
+            text, parsed = rn.parse_script(json.dumps(script))
+            self.assertEqual(rn.segment_chunks(parsed), ([0, 5, 9], 12))
+            whole = text + " ".join(m for _, m in parsed)
+            self.assertNotRegex(whole, r"(?i)\b(she|her|woman|their)\b")
+            self.assertIn("<Subject 1> raises his right hand, looking at the camera.", parsed[1][1])
+            self.assertIn("<d>[English] Hello there.</d>", parsed[0][1])
+            self.assertIn("stays silent", parsed[2][1])
+            self.assertEqual("<Audio 1>" in whole, mode != "Ref2VA")
+        self.assertEqual(rw.build_script("RefA2V", segments, None)["segments"][0]["end_frame"], 84)
+
+    def test_photo_description(self):
+        answer = "<think>x</think>\n" + "\n".join(f"**{k}:** {v}" for k, v in {**self.DESC, "SUBJECT": "A man.", "FRAMING": "vertical close-up, subject in the center, camera at eye level"}.items())
+        found = rw.parse_description(answer)
+        self.assertEqual({k: found[k] for k in self.DESC}, self.DESC)
+        self.assertIsNone(rw.parse_description("I cannot do this."))
+        for lowest, wide, shot in (("Feet", True, "horizontal full-body shot"), ("the knees", False, "vertical medium long shot"), ("chest", True, "horizontal medium close-up"), ("unclear", True, "")):
+            found = rw.parse_description(answer.replace("** waist", f"** {lowest}"), wide)
+            self.assertEqual(found["SHOT"], shot)
+            text = rw.build_script("Ref2VA", [(5, "Hello there.", None)], found)["segments"][0]["motion_text"]
+            self.assertIn(f"A {shot} frames" if shot else "The fixed shot of <Picture 1> frames", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

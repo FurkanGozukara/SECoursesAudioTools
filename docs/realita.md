@@ -73,7 +73,7 @@ size of another shape Realita shows more or less of the scene.
 | `live_preview` | `latent` shows the newest frames while the video is made. |
 | `crf`, `encoding_preset` | H.264 quality (lower = larger file) and encoder preset. |
 | `filename_prefix` | Folder and name under ComfyUI's output folder. |
-| `check_words` (optional) | On: when Realita makes the speech, every part is checked for missing words and made again when needed, see below. |
+| `check_words` (optional) | On: when Realita makes the speech, every part is checked for missing and repeated words and repaired when needed, see below. |
 | `whisper_name` (optional) | The Whisper large-v3 file for this check. Without the file the video is made without the check. |
 
 Outputs: `video`, a text `report` and the `audio`. The node saves the MP4 with sound and, beside it, a `.json` with the same
@@ -84,7 +84,13 @@ name that holds the report and the script.
 ## Word check
 
 Realita sometimes leaves out or garbles a word when it makes the speech itself, also with its official scripts and the full bf16
-weights. A recording is not affected: there the words are already in the sound.
+weights. It also begins its sentence again when it has time to spare, and because the next part starts from the last 0.71 s of the
+one before, that part then loses its first words. A recording is not affected: there the words are already in the sound.
+
+The official code lets a new part hear the last seconds of the part before. Realita takes that speech for words of the new sentence
+that are already said and skips four to six words, the same ones with every noise. So here a part hears only its own sound; it still
+sees the same pictures, and the voice stays the same (pitch and timbre measured over whole videos). A lip-sync video keeps the
+official rule.
 
 The language of a recording: Whisper's own guess follows the accent (English with a Turkish accent is "Turkish" with 80 %). So
 every language with a chance of 5 % or more writes down the first windows, and the most convincing transcript decides.
@@ -92,9 +98,16 @@ every language with a chance of 5 % or more writes down the first windows, and t
 With `check_words` Whisper reads the sound of every finished part against its words. A word counts as lost only when Whisper
 neither writes it nor finds it likely at its place, so a name in another spelling or "ten" written as 10 passes; the same other
 spelling twice also passes, because then Whisper writes that name so. The sampler
-then goes back to the start of that part and makes it again with other noise, at most four times, and keeps the best try. When
-nothing is missing, the video is exactly the one you get without the check. Whisper waits in system RAM and visits the GPU in
-two halves of less than 2 GB. The report and the console show which parts were made again and which words are still missing.
+then goes back to the start of that part and makes it again, at most four times, and keeps the best try. Every repeat has other
+noise and hears another stretch of the sound before it, because which words get lost depends on that much more than on the noise.
+
+When every word is there but the sentence begins again, the part simply ends in the pause before the repeat: nothing is computed
+twice, the video gets shorter by those chunks and the next part starts from a quiet picture. Only a repeat without a pause before
+it is made again.
+
+When nothing is missing or repeated, the video is exactly the one you get without the check. Whisper waits in system RAM and
+visits the GPU in two halves of less than 2 GB. The report and the console show which parts were made again or ended earlier and
+which words are still missing (`word_check`: `made_again`, `shortened` in chunks, `lost`, `added`).
 
 The check knows the languages of Whisper large-v3 and parts of at most 29 s. If it fails for any reason, the video goes on without it.
 

@@ -42,7 +42,10 @@ AUDIO_WINDOW = 600    # latents (15 s) the driving audio encoder sees, ending at
 AUDIO_CONTEXT = 24    # latents on both sides of a decoded sound window
 AUDIO_DECODE = 800    # latents (20 s) decoded at once
 REFERENCE_SEED = 42
-WORD_REPEATS = 4      # how often a part that lost words is made again
+# How far back Realita hears in the first try of a part and in its repeats (see StreamPlan). Which words get lost depends on this
+# much more than on the noise, so every repeat hears another stretch.
+HEARING = ("segment", "anchor", "always", "segment", "always")
+WORD_REPEATS = len(HEARING) - 1
 MODES = ["Realita speaks the script", "speak in the voice of the audio", "lip-sync to the audio"]
 SHAPES = ["exact width x height", "follow the photo"]
 MODE_NAMES = {MODES[0]: "Ref2VA", MODES[1]: "RefA2VA", MODES[2]: "RefA2V"}
@@ -378,7 +381,7 @@ class SERealitaSampler:
             "filename_prefix": ("STRING", {"default": "video/Realita/Realita"}),
         }, "optional": {
             "check_words": ("BOOLEAN", {"default": True, "label_on": "ON: a part that lost words is made again (best)", "label_off": "OFF: every part is made once",
-                                        "tooltip": "When Realita speaks: Whisper listens to every finished part. If words are missing, the part is made again, up to four times."}),
+                                        "tooltip": "When Realita speaks: Whisper listens to every finished part. If words are missing or repeated, the part is made again, up to four times."}),
             "whisper_name": (folder_paths.get_filename_list("audio_encoders"), {"default": DEFAULT_WHISPER, "tooltip": "Full Whisper large-v3 file for the word check."}),
         }, "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT"}}
 
@@ -421,7 +424,7 @@ class SERealitaSampler:
         frames = chunk_count * rs.CHUNK_FRAMES + rs.TAIL_FRAMES
         saved_frames = saved_frames or frames
         starts = [s for s in starts if s < chunk_count]
-        plan = rs.StreamPlan(rs.video_latents(frames), lat_h, lat_w, rs.audio_latents(frames), starts)
+        plan = rs.StreamPlan(rs.video_latents(frames), lat_h, lat_w, rs.audio_latents(frames), starts, "always" if mode == "RefA2V" else HEARING[0])
         audio_t = plan.chunks[-1][3]
         print(f"{LOG} {mode}: {saved_frames} frames ({saved_frames / rs.FPS:.1f} s) at {width}x{height}, {len(plan)} chunks, {len(starts)} motion prompts", flush=True)
 
@@ -470,7 +473,7 @@ class SERealitaSampler:
         tape, sound = rs.LatentTape(), []
         writer = checker = None
         words = [realita_words.spoken_words(motion) for _, motion in cond["segments"][:len(starts)]]
-        checked = {"parts": 0, "made_again": 0, "lost": {}, "seconds": 0.0}
+        checked = {"parts": 0, "made_again": 0, "lost": {}, "added": {}, "shortened": 0, "seconds": 0.0}
         try:
             # ---- all chunks
             generator = torch.Generator("cpu")
@@ -511,12 +514,22 @@ class SERealitaSampler:
                 else:
                     state, tries = run.snapshot(part), []
                     while True:
+                        plan.sound_from = HEARING[len(tries)]
                         made = make_part(first, stop)
-                        t1, lost = time.perf_counter(), []
+                        t1, lost, added, open_end = time.perf_counter(), [], "", False
                         try:
                             before = sound[-1:]  # the decoder needs some sound before the part
                             wave = decode_audio(audio_vae, torch.cat(before + [audio for _, audio in made], dim=-1))[:, sum(a.shape[-1] for a in before) * HOP:]
-                            lost = checker.lost(mono_16k({"waveform": wave[None], "sample_rate": SAMPLE_RATE}), said, language)
+                            speech = mono_16k({"waveform": wave[None], "sample_rate": SAMPLE_RATE})
+                            lost, added, end = checker.listen(speech, said, language)
+                            if end and not lost and stop < len(plan):
+                                keep = realita_words.quiet_border(speech, end, rs.CHUNK_FRAMES / rs.FPS, stop - first)
+                                open_end = keep == 0
+                                if 0 < keep < stop - first:  # every word is there: the part ends in the pause, before the voice begins again
+                                    print(f"{LOG} part {part + 1}: ends {(stop - first - keep) * rs.CHUNK_FRAMES / rs.FPS:.1f} s earlier, before the voice begins again{added and ': ' + added}", flush=True)
+                                    made = made[:keep]
+                                if keep:
+                                    added = ""
                         except mm.InterruptProcessingException:
                             raise
                         except Exception as error:  # the video is worth more than its check
@@ -524,15 +537,23 @@ class SERealitaSampler:
                             checker = None
                         mm.load_models_gpu([model], memory_required=working)  # what had to make room comes back
                         checked["seconds"] += time.perf_counter() - t1
-                        done = not lost or len(tries) == WORD_REPEATS
-                        tries.append((lost, made, generator.get_state()))
-                        if lost:
-                            print(f"{LOG} part {part + 1}: not heard: {', '.join(lost)}{'' if done else ' - made again'}", flush=True)
+                        done = not (lost or added or open_end) or len(tries) == WORD_REPEATS
+                        tries.append((lost, added, made, generator.get_state(), sum(len(word) for word in lost) + len(added) + 3 * open_end, plan.sound_from))
+                        if lost or added or open_end:
+                            faults = "; ".join(filter(None, (lost and f"not heard: {', '.join(lost)}", added and f"said too much: {added}", open_end and "no pause at the end")))
+                            print(f"{LOG} part {part + 1}: {faults}{'' if done else ' - made again'}", flush=True)
                         if done:
                             break
                         run.restore(state)
-                    lost, best, after = min(tries, key=lambda t: sum(len(word) for word in t[0]))
-                    if best is not made:
+                    lost, added, best, after, _, plan.sound_from = min(tries, key=lambda t: t[4])
+                    cut = stop - first - len(best)
+                    if cut:
+                        plan.shorten(part, cut)
+                        starts[part + 1:] = [s - cut for s in starts[part + 1:]]
+                        stop -= cut
+                        progress.total -= cut
+                        checked["shortened"] += cut
+                    if cut or best is not made:
                         made = best
                         generator.set_state(after)  # the video goes on as if the other tries had not happened
                         run.restore(state)
@@ -542,18 +563,23 @@ class SERealitaSampler:
                     checked["made_again"] += len(tries) - 1
                     if lost:
                         checked["lost"][part + 1] = lost
+                    if added:
+                        checked["added"][part + 1] = added
                 if stop < len(plan):
                     run.commit(stop - 1, *(t.to(device) for t in made[-1]))
+                if driving is None:
+                    plan.sound_from = HEARING[0]
                 for video, audio in made:
                     tape.push(video)
                     if driving is None:
                         sound.append(audio)
+            saved_frames -= checked["shortened"] * rs.CHUNK_FRAMES
             if cuda:
                 torch.cuda.synchronize(device)
             sample_seconds = time.perf_counter() - t0
             sample_peak = torch.cuda.max_memory_allocated(device) / GB if cuda else None
             if checker is not None:
-                print(f"{LOG} word check: {checked['parts']} parts, {checked['made_again']} made again, {len(checked['lost'])} still with missing words, {checked['seconds']:.1f} s", flush=True)
+                print(f"{LOG} word check: {checked['parts']} parts, {checked['made_again']} made again, {len(checked['lost'])} still with missing words, {len(checked['added'])} with repeated words, {checked['seconds']:.1f} s", flush=True)
                 checker.close()
             run.close()
             mm.soft_empty_cache()

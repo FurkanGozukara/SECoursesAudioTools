@@ -113,9 +113,13 @@ class StreamPlan:
     """Chunk positions and history policy for one video.
 
     segment_starts: the chunk every motion prompt starts at, first one 0.
+    sound_from: how far back a chunk hears. "always": over the prompt switches, the official rule. "anchor": from the chunk before its
+    segment. "segment": its own segment. When Realita speaks by itself it takes the speech of the segment before for words of the new
+    one that are already said, and leaves them out.
     """
 
-    def __init__(self, latent_t, lat_h, lat_w, audio_t, segment_starts=(0,)):
+    def __init__(self, latent_t, lat_h, lat_w, audio_t, segment_starts=(0,), sound_from="always"):
+        self.sound_from = sound_from
         starts = [int(s) for s in segment_starts]
         self.chunks = build_chunks(latent_t, audio_t)
         if starts != sorted(set(starts)) or not starts or starts[0] != 0 or starts[-1] >= len(self.chunks):
@@ -127,6 +131,12 @@ class StreamPlan:
 
     def __len__(self):
         return len(self.chunks)
+
+    def shorten(self, segment, count):
+        """Leave out the last `count` chunks of a segment that is not the last one; everything after it moves forward."""
+        frames = (len(self.chunks) - 1 - count) * CHUNK_FRAMES + TAIL_FRAMES  # the tail is a chunk of its own
+        self.chunks = build_chunks(video_latents(frames), audio_latents(frames))
+        self.segment_starts = [s - count if i > segment else s for i, s in enumerate(self.segment_starts)]
 
     def segment(self, chunk):
         return bisect.bisect_right(self.segment_starts, chunk) - 1
@@ -180,7 +190,8 @@ class StreamPlan:
         else:
             full = self.full_history(chunk)
             keys = [(kind, i) for i in sorted(full | self.audio_history(chunk)) for kind in ("video", "audio") if kind == "audio" or i in full]
-        return [(kind, i) for kind, i in keys if kind == "video" or self.chunks[i][3] > self.chunks[i][2]]
+        first = {"always": 0, "anchor": self.sink(segment), "segment": self.segment_starts[segment]}[self.sound_from]
+        return [(kind, i) for kind, i in keys if kind == "video" or i >= first and self.chunks[i][3] > self.chunks[i][2]]
 
     def keeps(self, chunk, key):
         """Whether an entry is still needed after `chunk` was committed."""

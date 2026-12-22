@@ -273,9 +273,11 @@ def pause(token):
 
 
 def part_chunks(seconds):
-    """The length of a part with this much speech. Realita speaks about 1.3 times faster than speech_seconds and needs a second more
-    than the words: with less it loses words at the borders of the part, with more the mouth stays open in the silence."""
-    return max(4, math.ceil((seconds / 1.3 + 1.0) / CHUNK_SECONDS - 0.15))
+    """The length of a part with this much speech (speech_seconds and pauses).
+
+    Measured on 146 parts: the words end after 0.54 * seconds + 1.12. With 0.9 to 1.25 s left after them 3 of 35 parts lose words, with
+    less every second one. With more Realita begins its sentence again; the word check ends such a part in the pause before that."""
+    return max(4, math.ceil((0.54 * seconds + 1.12 + 0.9) / CHUNK_SECONDS))
 
 
 def divide(tokens):

@@ -1,9 +1,9 @@
 """Word check of SenseNova Realita: does a finished part of the video say every word of its script?
 
-Realita sometimes leaves words out or garbles them, also with its official scripts and the full bf16 weights. Whisper large-v3
-(the file that also writes the transcripts) reads the sound of a part against the script. A word is lost when Whisper neither
-writes it nor finds it likely at its place; a word that is only spelled in another way stays likely. The sampler then steps back
-to the start of the part and makes it again with other noise.
+Realita sometimes leaves words out, garbles them or begins its sentence again, also with its official scripts and the full bf16
+weights. Whisper large-v3 (the file that also writes the transcripts) reads the sound of a part against the script. A word is lost
+when Whisper neither writes it nor finds it likely at its place; a word that is only spelled in another way stays likely. The
+sampler then steps back to the start of the part and makes it again with other noise.
 """
 
 import contextlib
@@ -17,11 +17,12 @@ import torch
 
 import comfy.model_management as mm
 
-from .realita_script import load_whisper
+from .realita_script import align_words, load_whisper
 
 LONGEST = 29.0          # seconds Whisper hears at once
 NO_SPACES = ("zh", "yue", "ja", "th", "lo", "km", "my")
 UNLIKELY = 0.003        # words that are there, also numbers written as digits, stay above it
+CERTAIN = 0.3           # a word that is missing in the transcript is there after all when it is that likely (small words between others)
 UNLIKELY_SIGN = 0.1     # scripts without spaces: characters that are there are close to 1
 ALIKE = 0.6             # names and unusual words are often spelled in another way
 MOVE_ROOM = 2 * 1024 ** 3
@@ -39,6 +40,14 @@ def plain(text):
     return "".join(c for c in text if c.isalnum())
 
 
+def heard_words(heard):
+    return [w for w in map(plain, re.split(r"[\s\-\u2013\u2014]+", heard)) if w]
+
+
+def alike(word, there):
+    return word in "".join(there) or any(difflib.SequenceMatcher(None, word, w, autojunk=False).ratio() >= ALIKE for w in there)
+
+
 def lost_words(expected, heard, spaces=True):
     """[(word, instead)] of the expected words that were not heard; instead: what was heard in the place of a single word.
     expected: [(word, probability)] in order; heard: the transcript."""
@@ -47,22 +56,60 @@ def lost_words(expected, heard, spaces=True):
         blocks = difflib.SequenceMatcher(None, [s for s, _ in signs], list(plain(heard)), autojunk=False).get_opcodes()
         # one wrong character is another spelling of the same sound
         return [("".join(s for s, _ in signs[a:b]), "") for kind, a, b, _, _ in blocks if kind in ("delete", "replace") and b - a > 1 and min(p for _, p in signs[a:b]) < UNLIKELY_SIGN]
-    words = [plain(word) for word, _ in expected]
-    said = [w for w in map(plain, re.split(r"[\s\-\u2013\u2014]+", heard)) if w]
-    lost = []
+    words, said, lost = [plain(word) for word, _ in expected], heard_words(heard), []
     for kind, a, b, c, d in difflib.SequenceMatcher(None, words, said, autojunk=False).get_opcodes():
         if kind not in ("delete", "replace"):
             continue
         there = said[c:d]
-        if b - a <= 3 and any(w.isdigit() for w in there):
-            continue  # "ten" written as 10
+        # "ten" written as 10: beside missing words the number stays likelier than they are
+        limit = CERTAIN if not any(w.isdigit() for w in there) else 0.0 if b - a == 1 else UNLIKELY
         for i in range(a, b):
             word = words[i]
-            if not word or any(s.isdigit() for s in word) or expected[i][1] >= UNLIKELY or word in "".join(there):
-                continue
-            if not any(difflib.SequenceMatcher(None, word, w, autojunk=False).ratio() >= ALIKE for w in there):
+            if word and not any(s.isdigit() for s in word) and expected[i][1] < limit and not alike(word, there):
                 lost.append((expected[i][0].strip(), " ".join(there) if b - a == 1 else ""))
     return lost
+
+
+def added_words(expected, heard, spaces=True):
+    """What was said after the last expected word. With time to spare Realita begins its sentence again, and the next part suffers."""
+    words = [plain(word) for word, _ in expected]
+    said = heard_words(heard)
+    if not spaces:
+        words, said = list("".join(words)), list(plain(heard))
+    ends = [(m.a + m.size, m.b + m.size) for m in difflib.SequenceMatcher(None, words, said, autojunk=False).get_matching_blocks() if m.size]
+    if not ends:
+        return ""
+    a, c = ends[-1]
+    rest = said[c:]
+    if "".join(words[a:]) == "".join(rest):
+        return ""
+    rest = rest[len(words) - a:]  # what stands in the place of the last words is another spelling or a lost word, not an extra one
+    return (" " if spaces else "").join(rest) if spaces or len(rest) > 1 else ""
+
+
+def quiet_border(speech, end, step, count):
+    """How many of the `count` steps (of `step` seconds) of a part to keep, so that it ends in the pause after its last word.
+
+    The next part starts from the last step alone. When a word is on its way there, the next part loses its own first words.
+    speech: the sound of the part (16 kHz), end: the time of the last word. count: it ends in silence; 0: no border lies in a pause."""
+    frame = 320  # 20 ms
+    level = speech[:len(speech) // frame * frame].reshape(-1, frame).float().square().mean(dim=-1).sqrt()
+    if len(level) < 10:
+        return count
+    limit = 0.1 * float(torch.quantile(level, 0.9))
+    if float(torch.quantile(level, 0.05)) > 0.5 * limit:
+        return count  # sound behind the voice: pauses cannot be told
+    loud = (level > limit).tolist()
+    at = min(len(loud), max(0, round((end - 0.15) * 50)))
+    while at < len(loud) and any(loud[at:at + 5]):  # the last word fades out
+        at += 1
+    quiet = at
+    while at < len(loud) and sum(loud[at:at + 5]) < 4:
+        at += 1
+    if at == len(loud):
+        return count if quiet < at else 0
+    keep = int((at / 50 + 0.02) / step)
+    return keep if 0 < keep and keep * step >= quiet / 50 else 0
 
 
 @contextlib.contextmanager
@@ -111,19 +158,20 @@ class WordCheck:
         return out
 
     @torch.inference_mode()
-    def lost(self, speech, text, language):
-        """The words of `text` that are missing in `speech` (mono 16 kHz)."""
+    def listen(self, speech, text, language):
+        """(the words of `text` that are missing in `speech`, words that were said after the end of `text`, where `text` ended in seconds).
+        speech: mono 16 kHz."""
         from transformers.models.whisper.tokenization_whisper import LANGUAGES, TO_LANGUAGE_CODE
         code = TO_LANGUAGE_CODE.get(language.lower())
         spaces = code not in NO_SPACES
         if f"<|{code}|>" not in self.settings["lang_to_id"] or not plain(text) or len(speech) > LONGEST * 16000:
-            return []
+            return [], "", None
         if not spaces:
             text = re.sub(r"[^\w]+", "", text)  # Whisper writes these languages without punctuation
         settings, model = self.settings, self.model
         tokens = self.tokenizer.encode(" " + text if spaces else text, add_special_tokens=False)
         if len(tokens) > 400:
-            return []
+            return [], "", None
         from transformers.modeling_outputs import BaseModelOutput
         mm.soft_empty_cache()
         if self.device.type != "cpu" and mm.get_free_memory(self.device) < MOVE_ROOM:
@@ -135,14 +183,19 @@ class WordCheck:
         # generate() works on the device of the model's first weight, which is the first small layer of the encoder
         with moved(model.model.encoder.conv1, self.device), moved(model.model.decoder, self.device), moved(model.proj_out, self.device):
             expected = self.likelihood(tokens, LANGUAGES[code], encoded, prompt)
-            if spaces and all(p >= UNLIKELY for _, p in expected):
-                return []
             ids = model.generate(encoder_outputs=BaseModelOutput(last_hidden_state=encoded), language=code, task="transcribe", return_timestamps=False, do_sample=False)
-        heard = self.tokenizer.decode([t for t in ids[0].tolist() if t < settings["decoder_start_token_id"] - 1])
+            ids = [t for t in ids[0].tolist() if t < settings["decoder_start_token_id"] - 1]
+            heard = self.tokenizer.decode(ids)
+            added, end = added_words(expected, heard, spaces), None
+            times = align_words(model, self.tokenizer, settings["alignment_heads"], encoded, prompt, ids, len(speech) / 16000, LANGUAGES[code]) if ids else []
+            rest = len(added.split() if spaces else added)
+            while times and rest > 0:
+                rest -= len(heard_words(times.pop()[2])) if spaces else len(plain(times.pop()[2]))
+            end = times[-1][1] if times else None
         # the same other word again, with other noise: that is how Whisper writes this word (a name)
         lost = [pair for pair in lost_words(expected, heard, spaces) if pair not in self.spellings]
         self.spellings.update((word, instead) for word, instead in lost if instead)
-        return [word for word, _ in lost]
+        return [word for word, _ in lost], added, end
 
     def close(self):
         self.model = None

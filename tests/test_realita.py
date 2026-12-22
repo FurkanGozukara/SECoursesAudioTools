@@ -268,7 +268,7 @@ class RealitaTests(unittest.TestCase):
             for part, first in enumerate(starts):
                 stop = (starts + (count,))[part + 1]
                 state, before = slab.snapshot(), dict(made)
-                for attempt in range(3):
+                for attempt, plan.sound_from in enumerate(rn.HEARING):  # every try hears another stretch
                     if attempt:
                         slab.restore(state)
                         made.clear()
@@ -302,6 +302,70 @@ class RealitaTests(unittest.TestCase):
         self.assertEqual(ww.lost_words(name, "Ask when today"), [("Nguyen", "when")])
         self.assertEqual(ww.lost_words(name, "Ask today"), [("Nguyen", "")])
         self.assertEqual(lost("北极星在右舷我们正朝西航行", "北极星在右线我们正朝西航行", "舷", False), [])
+        # measured parts: a digit beside missing words excuses only the number; small words are judged by their likelihood
+        rule = [("Three:", 0.374), ("switch", 0.0), ("the", 0.04), ("machine", 0.0027), ("off", 0.155), ("and", 0.9), ("wait", 0.9)]
+        self.assertEqual([w for w, _ in ww.lost_words(rule, "3. And wait")], ["switch", "machine"])
+        self.assertEqual([w for w, _ in ww.lost_words([("If", 0.0036), ("you", 0.35), ("are", 0.1), ("not", 0.05), ("sure,", 0.04), ("ask", 0.9), ("me.", 0.9)], "Ask me.")], ["If", "are", "not", "sure,"])
+
+    def test_word_check_hears_a_sentence_that_begins_again(self):
+        def added(text, heard, spaces=True):
+            return ww.added_words([(word, 0.5) for word in (text.split() if spaces else text)], heard, spaces)
+
+        text = "The red stop button is always within reach. Find it first."
+        self.assertEqual(added(text, text), "")
+        self.assertEqual(added(text, text + " Find it"), "find it")
+        self.assertEqual(added(text, text + " Find it first."), "find it first")
+        self.assertEqual(added(text, "The red stop button is always within reach. Find it frumped."), "")
+        self.assertEqual(added(text, "The red stop button is always within reach."), "")
+        self.assertEqual(added("so you can start in ten minutes.", "So you can start in 10 minutes. And"), "and")
+        self.assertEqual(added("We go to the work shop.", "We go to the workshop."), "")
+        self.assertEqual(added("我们开始吧", "我们开始吧我们", False), "我们")
+        self.assertEqual(added("我们开始吧", "我们开始吧吧", False), "")
+        self.assertEqual(added(text, ""), "")
+
+    def test_part_ends_in_the_pause_before_the_repeat(self):
+        step = 17 / 24
+        def sound(*spans, seconds=7 * step):
+            wave = 0.002 * torch.randn(int(seconds * 16000))
+            for a, b in spans:
+                wave[int(a * 16000):int(b * 16000)] += 0.2 * torch.sin(torch.arange(int(b * 16000) - int(a * 16000)) * 0.1)
+            return wave
+
+        self.assertEqual(ww.quiet_border(sound((0.1, 3.2), (4.0, 4.95)), 3.2, step, 7), 5)  # borders at 3.54 and 4.25: the first one lies in the pause
+        self.assertEqual(ww.quiet_border(sound((0.1, 3.4), (3.7, 4.95)), 3.4, step, 7), 5)
+        self.assertEqual(ww.quiet_border(sound((0.1, 3.6), (4.0, 4.95)), 3.6, step, 7), 0)  # no border in the pause: made again
+        self.assertEqual(ww.quiet_border(sound((0.1, 3.2)), 3.2, step, 7), 7)
+        self.assertEqual(ww.quiet_border(sound((0.3, 4.95)), 3.2, step, 7), 0)
+        self.assertEqual(ww.quiet_border(torch.zeros(16000), 0.5, step, 1), 1)
+        self.assertEqual(ww.quiet_border(sound((0.1, 4.95)) + 0.05 * torch.randn(int(7 * step * 16000)), 3.2, step, 7), 7)  # noise behind the voice
+
+    def test_a_part_does_not_hear_the_one_before(self):
+        frames = 20 * 17 + 5
+        plan = rs.StreamPlan(rs.video_latents(frames), 4, 4, rs.audio_latents(frames), [0, 7, 13])
+        heard, seen = {}, {}
+        for rule in ("always", "anchor", "segment"):
+            plan.sound_from = rule
+            heard[rule] = [[i for kind, i in plan.history(chunk) if kind == "audio"] for chunk in (7, 8, 12, 19)]
+            seen[rule] = [[i for kind, i in plan.history(chunk) if kind == "video"] for chunk in range(20)]
+        self.assertEqual(heard["always"], [[6], [2, 3, 4, 5, 6, 7], [6, 7, 8, 9, 10, 11], [12, 13, 14, 15, 16, 17, 18]])
+        self.assertEqual(heard["anchor"], [[6], [6, 7], [6, 7, 8, 9, 10, 11], [12, 13, 14, 15, 16, 17, 18]])
+        self.assertEqual(heard["segment"], [[], [7], [7, 8, 9, 10, 11], [13, 14, 15, 16, 17, 18]])
+        self.assertTrue(seen["always"] == seen["anchor"] == seen["segment"])  # the picture is the same for all
+        self.assertEqual(rn.HEARING[0], "segment")
+
+    def test_plan_without_the_end_of_a_part(self):
+        frames = 20 * 17 + 5
+        plan = rs.StreamPlan(rs.video_latents(frames), 4, 4, rs.audio_latents(frames), [0, 7, 13])
+        plan.shorten(1, 2)
+        frames = 18 * 17 + 5
+        fresh = rs.StreamPlan(rs.video_latents(frames), 4, 4, rs.audio_latents(frames), [0, 7, 11])
+        self.assertEqual((plan.chunks, plan.segment_starts), (fresh.chunks, fresh.segment_starts))
+        for chunk in range(18):
+            self.assertEqual(plan.history(chunk), fresh.history(chunk))
+            for kind in ("video", "audio"):
+                self.assertTrue(torch.equal(plan.positions(kind, chunk, chunk), fresh.positions(kind, chunk, chunk)))
+
+    def test_spoken_words_of_a_motion_prompt(self):
         self.assertEqual(ww.spoken_words("He nods. <S1> says <d>[Polish] Dzień dobry.</d> then <d>[Polish] Tak.</d>"), ("Dzień dobry. Tak.", "Polish"))
         self.assertEqual(ww.spoken_words("<Subject 1> stays silent."), ("", "English"))
 

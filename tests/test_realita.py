@@ -34,6 +34,10 @@ class FakeAudioVAE:
 
 
 class RealitaTests(unittest.TestCase):
+    def test_an_accent_does_not_decide_the_language(self):
+        # measured: an English lecture with a Turkish accent
+        self.assertEqual(rw.best_language([("tr", 0.801, -1.062), ("en", 0.188, -0.093)]), "en")
+
     def test_language_ignores_directions_and_follows_the_script_of_each_part(self):
         self.assertEqual(rw.detect_language("[leans forward and raises his hand to the camera] Merhaba, hoş geldiniz."), "Turkish")
         segments = rw.speech_segments("Let's count together now. [raises one finger] 一，二，三，四，五。 [nods] And that is all for today.", "English")

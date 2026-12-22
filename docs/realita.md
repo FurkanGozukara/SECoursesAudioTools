@@ -86,6 +86,9 @@ name that holds the report and the script.
 Realita sometimes leaves out or garbles a word when it makes the speech itself, also with its official scripts and the full bf16
 weights. A recording is not affected: there the words are already in the sound.
 
+The language of a recording: Whisper's own guess follows the accent (English with a Turkish accent is "Turkish" with 80 %). So
+every language with a chance of 5 % or more writes down the first windows, and the most convincing transcript decides.
+
 With `check_words` Whisper reads the sound of every finished part against its words. A word counts as lost only when Whisper
 neither writes it nor finds it likely at its place, so a name in another spelling or "ten" written as 10 passes; the same other
 spelling twice also passes, because then Whisper writes that name so. The sampler

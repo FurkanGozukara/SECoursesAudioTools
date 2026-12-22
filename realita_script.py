@@ -52,6 +52,7 @@ COMMON_WORDS = {
     "Vietnamese": "là và của có không một những được cho trong này với người các đã tôi bạn khi rất xin",
 }
 LANGUAGES = ["auto"] + sorted(set(COMMON_WORDS) | {name for name, _ in SCRIPTS})
+LIKELY_LANGUAGE = 0.05  # a language with less chance is not compared
 WHISPER_LANGUAGES = {"zh": "Chinese", "yue": "Cantonese", "ja": "Japanese", "ko": "Korean", "th": "Thai", "ar": "Arabic", "ru": "Russian", "el": "Greek", "he": "Hebrew",
                      "hi": "Hindi", "en": "English", "es": "Spanish", "fr": "French", "de": "German", "it": "Italian", "pt": "Portuguese", "tr": "Turkish", "pl": "Polish",
                      "nl": "Dutch", "id": "Indonesian", "vi": "Vietnamese"}
@@ -543,6 +544,42 @@ def load_whisper(path):
     return model.eval(), tokenizer, WhisperFeatureExtractor(feature_size=128), settings
 
 
+def best_language(candidates):
+    """The code with the most convincing transcript. candidates: [(code, probability of the language, mean log probability of its transcript)]"""
+    return max(candidates, key=lambda c: c[2])[0]
+
+
+def spoken_language(model, settings, extractor, pieces, device, dtype):
+    """The language code of a recording from its first minutes.
+
+    The language guess of Whisper follows the accent: English with a Turkish accent is "Turkish" with 80 %. So every language with
+    a real chance writes the words down, and the transcript that Whisper itself finds most likely decides.
+    """
+    from transformers.modeling_outputs import BaseModelOutput
+    start, special = settings["decoder_start_token_id"], settings["decoder_start_token_id"] - 1
+    codes = sorted((token, key.strip("<|>")) for key, token in settings["lang_to_id"].items())
+    encoded = [model.model.encoder(extractor([piece.numpy()], sampling_rate=16000, return_tensors="pt").input_features.to(device, dtype)).last_hidden_state for piece in pieces]
+    logits = lambda sound, ids: model(encoder_outputs=BaseModelOutput(last_hidden_state=sound), decoder_input_ids=torch.tensor([ids], device=device)).logits[0].float()  # noqa: E731
+    chance = torch.stack([logits(sound, [start])[-1][[token for token, _ in codes]].softmax(-1) for sound in encoded]).mean(0).tolist()
+    likely = sorted(((p, code) for p, (_, code) in zip(chance, codes)), reverse=True)[:3]
+    likely = [(p, code) for p, code in likely if p >= LIKELY_LANGUAGE] or likely[:1]
+    if len(likely) == 1:
+        return likely[0][1]
+    candidates = []
+    for p, code in likely:
+        prompt = [start, settings["lang_to_id"][f"<|{code}|>"], settings["task_to_id"]["transcribe"], settings["no_timestamps_token_id"]]
+        total, count = 0.0, 0
+        for sound in encoded:
+            ids = model.generate(encoder_outputs=BaseModelOutput(last_hidden_state=sound), language=code, task="transcribe", return_timestamps=False, do_sample=False)
+            tokens = [t for t in ids[0].tolist() if t < special]
+            if tokens:
+                chances = logits(sound, prompt + tokens)[len(prompt) - 1:-1].log_softmax(-1)
+                total += float(chances.gather(1, torch.tensor(tokens, device=device)[:, None]).sum())
+                count += len(tokens)
+        candidates.append((code, p, total / count if count else float("-inf")))
+    return best_language(candidates)
+
+
 @torch.inference_mode()
 def transcribe(path, speech, language="auto"):
     """Word times of a recording with a Whisper large-v3 file. speech: mono 16 kHz. Returns ([(start, end, " word")], language)."""
@@ -564,8 +601,7 @@ def transcribe(path, speech, language="auto"):
             group = windows[first:first + batch]
             mel = extractor([speech[a:b].numpy() for a, b in group], sampling_rate=16000, return_tensors="pt").input_features.to(device, dtype)
             if language == "auto":
-                token = int(model.detect_language(mel[:1])[0])
-                code = next(k for k, v in settings["lang_to_id"].items() if v == token).strip("<|>")
+                code = spoken_language(model, settings, extractor, [speech[a:b] for a, b in windows[:4]], device, dtype)
                 language = WHISPER_LANGUAGES.get(code, code)
             code = next((k for k, v in WHISPER_LANGUAGES.items() if v == language), language)
             encoded = model.model.encoder(mel).last_hidden_state

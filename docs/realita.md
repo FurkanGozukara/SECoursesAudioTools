@@ -37,7 +37,7 @@ edit it.
 | `speaking_speed` | How much time every sentence gets when the words are spoken by Realita. Not used for a recording. |
 | `gesture_seed` | Another number gives another order of the automatic gestures. |
 | `transcribe` | On: Whisper writes the words of a lip-sync recording into the script. Off: the sound alone drives the mouth. |
-| `whisper_name` | The Whisper large-v3 file. Loaded only for a lip-sync transcript. |
+| `whisper_name` | The Whisper large-v3 file for a lip-sync transcript. |
 | `describe` | On: Qwen3.5 9B describes the photo for the script. Off: a plain template. |
 | `references` (optional) | The gallery of the SECourses prompt box. Its first photo and first audio replace `picture` and `audio`. |
 | `picture`, `audio` (optional) | The photo (required here or in the gallery) and the voice clip or recording. |
@@ -73,11 +73,26 @@ size of another shape Realita shows more or less of the scene.
 | `live_preview` | `latent` shows the newest frames while the video is made. |
 | `crf`, `encoding_preset` | H.264 quality (lower = larger file) and encoder preset. |
 | `filename_prefix` | Folder and name under ComfyUI's output folder. |
+| `check_words` (optional) | On: when Realita makes the speech, every part is checked for missing words and made again when needed, see below. |
+| `whisper_name` (optional) | The Whisper large-v3 file for this check. Without the file the video is made without the check. |
 
 Outputs: `video`, a text `report` and the `audio`. The node saves the MP4 with sound and, beside it, a `.json` with the same
 name that holds the report and the script.
 
 **Length:** a lip-sync video is as long as the recording. Speech made by Realita is as long as its script.
+
+## Word check
+
+Realita sometimes leaves out or garbles a word when it makes the speech itself, also with its official scripts and the full bf16
+weights. A recording is not affected: there the words are already in the sound.
+
+With `check_words` Whisper reads the sound of every finished part against its words. A word counts as lost only when Whisper
+neither writes it nor finds it likely at its place, so a name in another spelling or "ten" written as 10 passes. The sampler
+then goes back to the start of that part and makes it again with other noise, at most two times, and keeps the best try. When
+nothing is missing, the video is exactly the one you get without the check. Whisper waits in system RAM and visits the GPU in
+two halves of less than 2 GB. The report and the console show which parts were made again and which words are still missing.
+
+The check knows the languages of Whisper large-v3 and parts of at most 29 s. If it fails for any reason, the video goes on without it.
 
 ## Directions
 
@@ -88,9 +103,11 @@ name that holds the report and the script.
 ```
 
 - Everything outside the brackets is spoken, also a time such as `0:12`.
-- The words are divided at sentences and commas into parts of about 3.5 s (about 10 English words). A direction covers the
-  first part after it; the other parts get an automatic gesture.
-- Two directions in a row make the first one a silent action of about two seconds.
+- Every sentence becomes a part of its own, two short ones share a part, and only a sentence of more than about 16 words is
+  cut, at a comma when it has one. A part lasts about a second longer than its words: in tighter parts Realita loses words, and
+  this second is the pause between two sentences. So write short sentences, and put the pauses where the periods are.
+- A direction covers the part its sentence starts in, two of them in one part are performed one after the other, and the other
+  parts get an automatic gesture. Two directions in a row make the first one a silent action of about two seconds.
 - `auto` reads only the words, not the directions, so English directions work with every language.
 
 **For a recording** (lip-sync): one direction per line, the time first.
@@ -123,17 +140,24 @@ texts and the voice clip, not on the length of the video.
 - Before the model is loaded, other models leave the GPU when the space is needed.
 - When the model itself does not fit, ComfyUI streams its weights as for every other model.
 - VRAM used by other programs is not counted as free. Close them, or choose a smaller size such as 960x544.
-- The text encoder, Qwen3.5 9B and Whisper are loaded only while they work.
+- The text encoder and Qwen3.5 9B are loaded only while they work. For the word check Whisper stays in system RAM (3 GB) while
+  the video is made.
 
-Measured time per chunk (0.71 s of video) at **1344x768**, 4 steps, on an **RTX 5090 32 GB**, with the INT8 ConvRot model file
-of Comfy-Org. The 24, 16 and 12 GB rows are the same RTX 5090 with a part of its VRAM blocked, not real smaller cards:
+Measured with the preset on Linux with one RTX A6000 whose free VRAM was limited; every size makes the same video as the 48 GB
+card as long as the script is the same:
 
-| VRAM | History on the GPU | History in system RAM (first version of this path) |
-|---|---|---|
-| 32 GB | 3.52 s (peak 29.1 GB) | 4.46 s (peak 21.1 GB) |
-| 24 GB | 4.63 s (peak 22.0 GB) | 4.50 s (peak 21.1 GB) |
-| 16 GB | 7.73 s (peak 13.8 GB) | 7.70 s (peak 14.0 GB) |
-| 12 GB | not measured | 9.12 s (peak 10.0 GB) |
+| Free VRAM | Size | Model weights | History | Highest use |
+|---|---|---|---|---|
+| 46 GB | 1344x768 | on the GPU | on the GPU | 43.6 GB |
+| 31 GB | 1344x768 | on the GPU | system RAM | 30.9 GB |
+| 23.3 GB | 1344x768 | on the GPU | system RAM | 23.2 GB |
+| 15.3 GB | 1344x768 | streamed | system RAM | 15.4 GB |
+| 11.4 GB | 1344x768 | streamed | system RAM | 11.7 GB |
+| 7.5 GB | 1344x768 | streamed | system RAM | 7.7 GB |
+| 5.6 GB | 960x544 | streamed | system RAM | 6.1 GB |
+
+Less VRAM costs time: with the history in system RAM a chunk takes about twice as long on this card, with streamed weights three
+to five times as long. On an RTX 5090 (PCIe 5) the difference is much smaller.
 
 ## Files
 
@@ -147,9 +171,9 @@ files are shared with our MiniMax H3, LongCat Avatar, MOSS-Image and Vidu S3 pre
 | `minimax_h3_video_vae_int8_convrot.safetensors` | vae/MiniMaxH3 | 2.8 GB |
 | `minimax_h3_audio_vae_fp32.safetensors` | vae/MiniMaxH3 | 0.6 GB |
 | `qwen3.5_9b_int8_convrot.safetensors` (photo description) | text_encoders | 9.7 GB |
-| `LongCat_Whisper_Large_V3_fp16.safetensors` (transcript) | audio_encoders | 3.1 GB |
+| `LongCat_Whisper_Large_V3_fp16.safetensors` (transcript, word check) | audio_encoders | 3.1 GB |
 
-The nodes download nothing. Whisper is needed only for a lip-sync transcript and Qwen3.5 9B only for the photo description.
+The nodes download nothing. Whisper is needed only for a lip-sync transcript and the word check, Qwen3.5 9B only for the photo description.
 
 ## Limits
 
@@ -161,5 +185,5 @@ The nodes download nothing. Whisper is needed only for a lip-sync transcript and
   that share an alphabet are marked with the main one; to switch between them, write the JSON script and mark each segment.
 - The MP4 is written after the last chunk. An interrupted run saves no video, so watch the live preview at the start of a long
   one.
-- A voice clip gives a similar voice, not a copy of the person. A long clip needs more memory; 5 to 15 s of clean speech is
+- A voice clip gives a similar voice, not a copy of the person. A long clip needs more memory; 3 to 6 s of clean speech is
   enough.

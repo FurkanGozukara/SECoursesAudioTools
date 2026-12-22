@@ -116,6 +116,31 @@ OTHERS: none
 
 Rules: SUBJECT is one of man, woman, boy, girl, person, or what it is if it is no person (robot, cat, puppet). LOOK gives the hair, the face (glasses, beard, expression) and the clothes and accessories, starting with He, She or It exactly as the photo shows. SCENE names the place, the main objects with their positions, and the light. LOWEST is the lowest part of the body that is inside the picture, one word: chin, shoulders, chest, waist, hips, knees or feet. Look where the bottom edge of the picture cuts the body, or where a desk hides the rest of it. When the whole person is in the picture it is feet, also under a long coat or robe. FRAMING gives only the subject's position in the picture and the camera height. SHORT completes the sentence "a shot frames the person ..." in at most 20 words: clothes and place. HANDS says where the hands are and what they hold, or "Both hands are outside the frame." OTHERS says which other people or animals are visible, also small ones far away, and where, or none. Plain English, one line each, no names, nothing you cannot see."""
 DESCRIBE_KEYS = ("SUBJECT", "LOOK", "SCENE", "LOWEST", "FRAMING", "SHORT", "HANDS", "OTHERS")
+EXAMPLE_PHRASES = ("tortoiseshell", "burgundy tie", "city view", "wooden bookcase", "green desk lamp", "navy suit jacket")
+
+
+BLANK_FORM = """SUBJECT: [man, woman, boy, girl, person, or what it is]
+LOOK: [He, She or It] faces [direction] with [expression], [hair], [clean-shaven face, stubble or beard] and [glasses]. [Clothes and accessories].
+SCENE: [main objects of the place, each with its position], in [light].
+LOWEST: [lowest visible part of the body]
+FRAMING: subject [position in the picture], camera at [camera height]
+SHORT: in [clothes] [place]
+HANDS: [where the hands are and what they hold]
+OTHERS: [other people or animals and where they are, or none]"""
+
+
+def ask_without_copying(prompt, phrases, form, ask):
+    """The answer to a prompt with a format example. When things of the example are in the answer, they may not be in the photo
+    (the video then changes to the place of the example), so the question is asked again with the same lines and blanks."""
+    answer = ask(prompt)
+    copied = [phrase for phrase in phrases if phrase in answer.lower()]
+    if copied:
+        print(f"[SECourses] the photo description repeats the format example ({', '.join(copied)}): asked again without the example", flush=True)
+        form = f"Form of the lines (replace every bracket with what THIS photo shows, leave out what it does not show):\n{form}"
+        answer = ask(re.sub(r"Format example.*?(?=\n\nRules:)", lambda _: form, prompt, flags=re.S)).replace("[", "").replace("]", "")
+    return answer
+
+
 # A wrong shot size makes the video start closer than the photo and drift back, so it follows from what is visible.
 SHOT_SIZES = (("feet|foot|shoe|boot|ankle|paw|base", "full-body shot"), ("knee|calf|calves|shin", "medium long shot"), ("hip|waist|thigh|belly|lap", "medium shot"),
               ("chest|torso|bust", "medium close-up"), ("shoulder|neck|chin|head|face", "close-up"))
@@ -143,6 +168,8 @@ def parse_description(answer, wide=True):
     for key in ("FRAMING", "SHORT"):
         found[key] = found[key].rstrip(". ")
     size = next((name for parts, name in SHOT_SIZES if re.search(parts, found["LOWEST"].lower())), None)
+    if size in ("medium close-up", "close-up") and re.search(r"\b(desk|table|counter|workbench|lap)\b", found["HANDS"].lower()) and not re.search(r"outside|out of|not visible|hidden", found["HANDS"], flags=re.I):
+        size = "medium shot"  # hands that lie on something are at the waist
     found["SHOT"] = f"{'horizontal' if wide else 'vertical'} {size}" if size else ""
     place = ", ".join(p.strip() for p in found["FRAMING"].split(",") if p.strip() and not re.search(r"\bshot\b|close-up|portrait", p, flags=re.I))
     found["FRAMING"] = ", ".join(p for p in (found["SHOT"].capitalize() or "The framing of <Picture 1>", place) if p)
@@ -159,8 +186,8 @@ def describe_photo(clip, picture):
         size = (max(32, round(w * scale / 32) * 32), max(32, round(h * scale / 32) * 32))
         pil = Image.fromarray((frame[0].clamp(0, 1) * 255).round().to(torch.uint8).cpu().numpy()).resize(size, Image.Resampling.LANCZOS)
         frame = torch.from_numpy(np.asarray(pil).astype(np.float32) / 255.0)[None]
-    answer = TextGenerateV2.execute(clip=clip, prompt=DESCRIBE, max_length=500, sampling_mode={"sampling_mode": "off"}, thinking=False,
-                                    images={"image1": frame}).args[0]
+    answer = ask_without_copying(DESCRIBE, EXAMPLE_PHRASES, BLANK_FORM, lambda prompt: TextGenerateV2.execute(
+        clip=clip, prompt=prompt, max_length=500, sampling_mode={"sampling_mode": "off"}, thinking=False, images={"image1": frame}).args[0])
     found = parse_description(answer, w >= h)
     if found is None:
         print(f"{LOG} the photo description was not usable, the plain template is used. Answer: {answer[:300]!r}", flush=True)
@@ -203,62 +230,108 @@ def speech_seconds(text, language):
     return sum(0.18 + 0.049 * len(re.sub(r"\d", "", w)) + 0.28 * len(re.findall(r"\d", w)) for w in re.findall(r"\w+(?:['’]\w+)*", text))
 
 
-def split_sentences(text):
-    return [p.strip() for p in re.findall(r"[^.!?。！？…]+(?:[.!?。！？…]+[\"”')]*|$)(?=\s|$|[^\s])", text) if re.search(r"\w", p)]
-
-
-def split_long(sentence, language, limit):
-    """Cut a sentence that is longer than `limit` units at commas, or else at a word, into parts of similar length."""
-    total = units(sentence, language)
-    if total <= limit:
-        return [sentence]
-    count = math.ceil(total / limit)
-    pieces = [p for p in re.split(r"(?<=[,;:，、；：])\s*", sentence) if p.strip()]
-    if len(pieces) < count:
-        pieces = [c for c in sentence] if language in NO_SPACES else sentence.split()
-    joiner = "" if language in NO_SPACES else " "
-    parts, current = [], ""
+def spoken_tokens(words, language):
+    """The words (characters in scripts without spaces) with the punctuation that belongs to them."""
+    pieces = re.findall(r"[A-Za-z0-9]+|\S", words) if language in NO_SPACES else words.split()
+    tokens = []
     for piece in pieces:
-        candidate = (current + joiner + piece).strip() if current else piece.strip()
-        if current and units(candidate, language) > total / count * 1.15 and len(parts) < count - 1:
-            parts.append(current)
-            candidate = piece.strip()
-        current = candidate
-    parts.append(current)
-    return [q for p in parts for q in (split_long(p, language, limit) if units(p, language) > limit and len(parts) > 1 else [p])]
+        if re.search(r"\w", piece) or not tokens:
+            tokens.append(piece)
+        else:
+            tokens[-1] += piece if language in NO_SPACES else f" {piece}"
+    return tokens
+
+
+# Words that open a new clause, where a speaker takes a breath.
+CLAUSE_WORDS = frozenset((
+    "and but or so because until when while which that if before after where then than "  # English
+    "y e o pero porque cuando hasta mientras que si donde como aunque et ou mais car quand qui dont où puis lorsque "  # Spanish, French
+    "und oder aber weil wenn bis dass denn als ma perché quando mentre che finché mas quando enquanto até ve veya ama çünkü ki ise "  # German, Italian, Portuguese, Turkish
+    "и а но или что когда пока если чтобы потому i lub ale że gdy bo en maar omdat och men att när").split())  # Russian, Polish, Dutch, Swedish
+
+
+def border_cost(token, following=None):
+    """How much a part suffers when it ends after this word: nothing at the end of a sentence, most inside a phrase.
+
+    There is about a second of silence between two parts, and Realita can lose the words next to it when they belong together."""
+    end = token.rstrip("\"'”’»)] ")[-1:]
+    if end and end in ".!?…。！？؟।":
+        return 0.0
+    if end and end in ",;:，、；：،؛—–":
+        return 1.5
+    if token.lower() in CLAUSE_WORDS:
+        return 5.0
+    if following is not None and following.lower() in CLAUSE_WORDS:
+        return 2.2
+    return 4.6 if token.isascii() and len(token) < 5 else 4.0
+
+
+def pause(token):
+    """The silence after this word when the speech goes on in the same part."""
+    return {0.0: 0.45, 1.5: 0.2}.get(border_cost(token), 0.0)
+
+
+def part_chunks(seconds):
+    """The length of a part with this much speech. Realita speaks about 1.3 times faster than speech_seconds and needs a second more
+    than the words: with less it loses words at the borders of the part, with more the mouth stays open in the silence."""
+    return max(4, math.ceil((seconds / 1.3 + 1.0) / CHUNK_SECONDS - 0.15))
+
+
+def divide(tokens):
+    """Cut [(word, seconds, direction)] into parts: [(first, last + 1, chunks)].
+
+    A part is a whole sentence, or two or three short ones. Only a sentence that needs more than 8 chunks is cut, at a comma when there is one.
+    """
+    best = [(0.0, 0, 0)] + [(math.inf, 0, 0)] * len(tokens)
+    for last in range(1, len(tokens) + 1):
+        speech = 0.0
+        for first in range(last - 1, -1, -1):
+            speech += tokens[first][1] + (pause(tokens[first][0]) if first < last - 1 else 0.0)
+            chunks = part_chunks(speech)
+            if chunks > 10 and first < last - 1:
+                break
+            late = sum(direction is not None for _, _, direction in tokens[first + 1:last])
+            inner = sum(border_cost(token) == 0.0 for token, _, _ in tokens[first:last - 1])
+            cost = (best[first][0] + 0.6 + {4: 0.5, 5: 0.0, 6: 0.0, 7: 0.2, 8: 0.5}.get(chunks, 2.0 * (chunks - 6)) + 0.3 * inner + 0.8 * late
+                    + border_cost(tokens[last - 1][0], tokens[last][0] if last < len(tokens) else None))
+            if cost < best[last][0]:
+                best[last] = (cost, first, chunks)
+    parts, last = [], len(tokens)
+    while last:
+        _, first, chunks = best[last]
+        parts.insert(0, (first, last, chunks))
+        last = first
+    return parts
 
 
 def speech_segments(text, language, speed="normal"):
     """[(chunks, words, direction or None)] for text the model speaks itself."""
-    base, out = language, []
-    clock, used = 0.0, 0  # the parts follow the running time, so that rounding to chunks adds no silence
+    base, groups = language, []  # one group: a silent action, or words of one language
     for direction, words in re.findall(r"(?:\[([^\]]+)\])?([^\[]*)", text):
-        direction = direction.strip() or None
+        direction = direction.strip().rstrip(".") or None
         words = re.sub(r"\s+", " ", words).strip()
         if not re.search(r"\w", words):
-            if direction:  # a silent action
-                out.append([3, "", direction])
-                clock, used = clock + 3 * CHUNK_SECONDS, used + 3
+            if direction:
+                groups.append((None, direction))
             continue
         language = part_language(words, base)
-        rate = units(words, language) / speech_seconds(words, language) * SPEEDS[speed]
-        limit = max(3, round(rate * SEGMENT_CHUNKS * CHUNK_SECONDS * 1.12))
-        parts = []
-        for sentence in split_sentences(words):
-            for part in split_long(sentence, language, limit):
-                joined = f"{parts[-1]}{'' if language in NO_SPACES else ' '}{part}" if parts else part
-                if parts and units(joined, language) <= limit:
-                    parts[-1] = joined
-                else:
-                    parts.append(part)
-        for index, part in enumerate(parts):
-            clock = max(clock, (used - 0.5) * CHUNK_SECONDS) + speech_seconds(part, language) / SPEEDS[speed]
-            chunks = max(2, round(clock / CHUNK_SECONDS) - used)
-            used += chunks
-            out.append([chunks, part, direction if index == 0 else None])
+        if not groups or groups[-1][0] != language:
+            groups.append((language, []))
+        tokens = spoken_tokens(words, language)
+        seconds = [speech_seconds(token, language) / SPEEDS[speed] for token in tokens]
+        slower = max(1.0, 2 * CHUNK_SECONDS / sum(seconds)) if direction else 1.0  # an action needs time, also with one word
+        groups[-1][1].extend((token, time * slower, direction if index == 0 else None) for index, (token, time) in enumerate(zip(tokens, seconds)))
+    out = []
+    for language, items in groups:
+        if language is None:
+            out.append((3, "", items))
+            continue
+        for first, last, chunks in divide(items):
+            directions = [d for _, _, d in items[first:last] if d]
+            out.append((chunks, ("" if language in NO_SPACES else " ").join(t for t, _, _ in items[first:last]), ", then ".join(directions) or None))
     if not out:
         raise ValueError("Realita: write the words the person should say in the prompt box (or connect a recording and choose lip-sync).")
-    return [tuple(item) for item in out]
+    return out
 
 
 def audio_segments(words, seconds, marks=()):
@@ -373,8 +446,8 @@ def build_script(mode, segments, desc=None, language="English", voice="", direct
         f"overall_soundscape:\n{sound}\n\nnon_diegetic_music:\nN/A")
     says = {"Ref2VA": f"speaks in {voice}", "RefA2VA": "speaks in a voice matching <Audio 1>", "RefA2V": "speaks in the voice of <Audio 1>"}[mode]
     direction = direction.strip().rstrip(".")
-    # Automatic hand gestures out of crossed arms or with something in the hands come out deformed.
-    acts = gestures(level, len(segments), seed, pos, not re.search(r"cross|fold|clasp|interlock|hold|grip|carr|pocket|behind|lean", hands, flags=re.I))
+    # Automatic hand gestures out of crossed arms, with something in the hands or from outside the picture come out deformed.
+    acts = gestures(level, len(segments), seed, pos, not re.search(r"cross|fold|clasp|interlock|hold|grip|carr|pocket|behind|lean|outside|out of|not visible|hidden|cropped", hands, flags=re.I))
     out, frame = [], -1
     for index, (chunks, words, cue) in enumerate(segments):
         act = (cue or acts[index]).strip().rstrip(".")
@@ -451,34 +524,39 @@ def align_words(model, tokenizer, heads, encoded, prompt, tokens, seconds, langu
     return [(float(starts[a]), float(starts[min(b, len(starts) - 1)]), word) for word, a, b in zip(words, edges[:-1], edges[1:])]
 
 
-@torch.inference_mode()
-def transcribe(path, speech, language="auto"):
-    """Word times of a recording with a Whisper large-v3 file. speech: mono 16 kHz. Returns ([(start, end, " word")], language)."""
+def load_whisper(path):
+    """(model in system RAM, tokenizer, feature extractor, generation settings) of a Whisper large-v3 file."""
     from transformers import GenerationConfig, WhisperConfig, WhisperFeatureExtractor, WhisperForConditionalGeneration, WhisperTokenizerFast
-    from transformers.modeling_outputs import BaseModelOutput
-    speech = speech.float().cpu()
-    windows = speech_windows(speech)
-    if not windows:
-        return [], "English" if language == "auto" else language
-    device = mm.get_torch_device()
     sd = comfy.utils.load_torch_file(path)
     if "model.decoder.embed_tokens.weight" not in sd:
-        raise ValueError("Realita: select the full Whisper large-v3 file (LongCat_Whisper_Large_V3_fp16.safetensors) for the transcript.")
-    mm.free_memory(6 * 1024 ** 3, device)
-    batch = 4 if device.type == "cpu" or mm.get_free_memory(device) > 7 * 1024 ** 3 else 1
+        raise ValueError("Realita: select the full Whisper large-v3 file (LongCat_Whisper_Large_V3_fp16.safetensors).")
     config = WhisperConfig.from_json_file(os.path.join(ASSETS, "config.json"))
     config._attn_implementation = "sdpa"
     with torch.device("meta"):
         model = WhisperForConditionalGeneration(config)
     sd.setdefault("proj_out.weight", sd["model.decoder.embed_tokens.weight"])
     model.load_state_dict(sd, strict=True, assign=True)
-    dtype = torch.float32 if device.type == "cpu" else torch.float16
-    model = model.to(device, dtype).eval()
     with open(os.path.join(ASSETS, "generation_config.json"), encoding="utf-8") as handle:
         settings = json.load(handle)
     model.generation_config = GenerationConfig.from_dict(settings)
     tokenizer = WhisperTokenizerFast(tokenizer_file=os.path.join(ASSETS, "tokenizer.json"), pad_token="<|endoftext|>")
-    extractor = WhisperFeatureExtractor(feature_size=128)
+    return model.eval(), tokenizer, WhisperFeatureExtractor(feature_size=128), settings
+
+
+@torch.inference_mode()
+def transcribe(path, speech, language="auto"):
+    """Word times of a recording with a Whisper large-v3 file. speech: mono 16 kHz. Returns ([(start, end, " word")], language)."""
+    from transformers.modeling_outputs import BaseModelOutput
+    speech = speech.float().cpu()
+    windows = speech_windows(speech)
+    if not windows:
+        return [], "English" if language == "auto" else language
+    device = mm.get_torch_device()
+    model, tokenizer, extractor, settings = load_whisper(path)
+    mm.free_memory(6 * 1024 ** 3, device)
+    batch = 4 if device.type == "cpu" or mm.get_free_memory(device) > 7 * 1024 ** 3 else 1
+    dtype = torch.float32 if device.type == "cpu" else torch.float16
+    model = model.to(device, dtype)
     words = []
     try:
         for first in range(0, len(windows), batch):
@@ -500,7 +578,7 @@ def transcribe(path, speech, language="auto"):
                     found = align_words(model, tokenizer, settings["alignment_heads"], encoded[index:index + 1], prompt, tokens, (b - a) / 16000, language)
                     words += [(a / 16000 + start, a / 16000 + end, word) for start, end, word in found]
     finally:
-        del model, sd
+        del model
         mm.soft_empty_cache()
     seconds, out, last = len(speech) / 16000, [], 0.0
     for start, end, word in words:

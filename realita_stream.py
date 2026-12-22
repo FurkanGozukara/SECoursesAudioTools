@@ -275,6 +275,8 @@ class HistorySlab:
         row = fixed_rows + prompt_rows
         for kind, (count, rows) in plan.slot_sizes().items():
             self.free[kind] = [row + i * rows for i in reversed(range(count))]
+            if kind == "audio":
+                self.audio_rows = (row, row + count * rows)
             row += count * rows
         self.rows = row
         self.params = None
@@ -330,6 +332,22 @@ class HistorySlab:
             else:
                 runs.append([first, first + rows])
         return keys, runs
+
+    def snapshot(self):
+        """State at the start of a part. The picture rows that the part needs (its anchor) stay in place until its last chunk is
+        committed, so only the few audio rows are copied."""
+        self.reset_prefetch()
+        a, b = (row * self.heads for row in self.audio_rows)
+        return dict(self.entries), {kind: list(rows) for kind, rows in self.free.items()}, [[t[:, a:b].to("cpu", copy=True) for t in block] for block in self.store]
+
+    def restore(self, state):
+        self.reset_prefetch()
+        entries, free, audio = state
+        self.entries, self.free = dict(entries), {kind: list(rows) for kind, rows in free.items()}
+        a, b = (row * self.heads for row in self.audio_rows)
+        for block, saved in zip(self.store, audio):
+            for t, rows in zip(block, saved):
+                t[:, a:b].copy_(rows)
 
     # -- data --------------------------------------------------------------
 
@@ -581,6 +599,16 @@ class RealitaRun:
         self.prompt = segment
         self.tables.clear()
         self.seconds["prefill"] += time.perf_counter() - started
+
+    def snapshot(self, segment):
+        """State before the first chunk of a segment; valid until the last chunk of the segment is committed."""
+        self.use_prompt(segment)
+        return self.slab.snapshot()
+
+    def restore(self, state):
+        """Step back to a snapshot, to make the segment again."""
+        self.slab.restore(state)
+        self.tables.clear()
 
     # -- passes ------------------------------------------------------------
 

@@ -27,6 +27,7 @@ from comfy_api.latest import InputImpl
 
 from . import realita_script as script_tools
 from . import realita_stream as rs
+from . import realita_words
 from .avatarforever_nodes import send_panel_preview
 from .h3_streaming_nodes import FFmpegWriter, fit_waveform, mux_audio, normalize_waveform, write_wav
 from .longcat_avatar_nodes import DEFAULT_WHISPER, _entry_path, _load_audio_file, _load_image_file, mono_16k
@@ -36,10 +37,12 @@ LOG = "[Realita]"
 GB = 1024 ** 3
 SAMPLE_RATE = 32000
 HOP = 800
+VOICE_SECONDS = 15  # the longest voice clip; the official ones have 3 to 6 s
 AUDIO_WINDOW = 600    # latents (15 s) the driving audio encoder sees, ending at the current chunk
 AUDIO_CONTEXT = 24    # latents on both sides of a decoded sound window
 AUDIO_DECODE = 800    # latents (20 s) decoded at once
 REFERENCE_SEED = 42
+WORD_REPEATS = 2      # how often a part that lost words is made again
 MODES = ["Realita speaks the script", "speak in the voice of the audio", "lip-sync to the audio"]
 SHAPES = ["exact width x height", "follow the photo"]
 MODE_NAMES = {MODES[0]: "Ref2VA", MODES[1]: "RefA2VA", MODES[2]: "RefA2V"}
@@ -164,6 +167,17 @@ def decode_audio(audio_vae, latent):
         wave = audio_vae.decode(latent[..., l0:l1]).movedim(-1, 1)[0].float().cpu()
         parts.append(wave[:, (a - l0) * HOP:(b - l0) * HOP])
     return torch.cat(parts, dim=-1)
+
+
+def voice_clip(waveform, rate):
+    """The start of a long recording, cut in the quietest moment: a voice reference stays in memory for the whole video."""
+    if waveform.shape[-1] <= VOICE_SECONDS * rate:
+        return waveform
+    step = rate // 20
+    level = waveform[..., :VOICE_SECONDS * rate].float().square().mean(0).reshape(-1, step).mean(1)
+    end = (len(level) - 60 + int(level[-60:].argmin()) + 1) * step  # somewhere in the last 3 s
+    print(f"{LOG} the voice clip has {waveform.shape[-1] / rate:.1f} s: its first {end / rate:.1f} s are used (3 to 6 s of clean speech are enough)", flush=True)
+    return waveform[..., :end]
 
 
 # ---------------------------------------------------------------------------
@@ -361,7 +375,15 @@ class SERealitaSampler:
             "crf": ("INT", {"default": 17, "min": 0, "max": 51}),
             "encoding_preset": (ENCODER_PRESETS, {"default": "fast"}),
             "filename_prefix": ("STRING", {"default": "video/Realita/Realita"}),
+        }, "optional": {
+            "check_words": ("BOOLEAN", {"default": True, "label_on": "ON: a part that lost words is made again (best)", "label_off": "OFF: every part is made once",
+                                        "tooltip": "When Realita speaks: Whisper listens to every finished part. If words are missing, the part is made again, up to two times."}),
+            "whisper_name": (folder_paths.get_filename_list("audio_encoders"), {"default": DEFAULT_WHISPER, "tooltip": "Full Whisper large-v3 file for the word check."}),
         }, "hidden": {"unique_id": "UNIQUE_ID", "prompt": "PROMPT"}}
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, whisper_name=None):
+        return True  # without the file the video is made without the word check
 
     RETURN_TYPES = ("VIDEO", "STRING", "AUDIO")
     RETURN_NAMES = ("video", "report", "audio")
@@ -373,7 +395,7 @@ class SERealitaSampler:
 
     @torch.inference_mode()
     def sample(self, model, conditioning, video_vae, audio_vae, seed, steps=4, history="auto", history_type="int8", live_preview="latent", crf=17,
-               encoding_preset="fast", filename_prefix="video/Realita/Realita", unique_id=None, prompt=None):
+               encoding_preset="fast", filename_prefix="video/Realita/Realita", check_words=True, whisper_name=DEFAULT_WHISPER, unique_id=None, prompt=None):
         if rs.h3 is None or not isinstance(getattr(model.model, "diffusion_model", None), rs.h3.MiniMaxH3Model):
             raise ValueError("Realita: connect the SenseNova Realita model (a MiniMax H3 model) to model.")
         started = time.perf_counter()
@@ -408,6 +430,7 @@ class SERealitaSampler:
         if mode == "RefA2V":
             driving = encode_driving_audio(audio_vae, fit_waveform(waveform, audio_t * HOP), plan.chunks)
         elif mode == "RefA2VA":
+            waveform = voice_clip(waveform, SAMPLE_RATE)
             voice = audio_vae.encode(waveform[None].movedim(1, -1)).float()
         picture = video_vae.encode(cond["picture"]).float()
         encode_seconds = time.perf_counter() - t0
@@ -444,7 +467,9 @@ class SERealitaSampler:
         panels = preview_ids(prompt, unique_id)
         run = rs.RealitaRun(model, plan, lat_h, lat_w, history_type, not on_gpu)
         tape, sound = rs.LatentTape(), []
-        writer = None
+        writer = checker = None
+        words = [realita_words.spoken_words(motion) for _, motion in cond["segments"][:len(starts)]]
+        checked = {"parts": 0, "made_again": 0, "lost": {}, "seconds": 0.0}
         try:
             # ---- all chunks
             generator = torch.Generator("cpu")
@@ -452,25 +477,84 @@ class SERealitaSampler:
             generator.manual_seed(seed)
             t0 = time.perf_counter()
             run.start(cond["global"], prompts, picture.to(device), None if voice is None else voice.to(device), noise(picture.shape))
-            for chunk in range(len(plan)):
-                clean = None if driving is None or driving[chunk] is None else driving[chunk].to(device)
-                video, audio = rs.sample_chunk(run, chunk, clean, steps, noise)
-                if chunk + 1 < len(plan):
-                    run.commit(chunk, video, audio)
-                if os.environ.get("REALITA_DEBUG"):
-                    print(f"{LOG} chunk {chunk}: pool {torch.cuda.memory_reserved(device) / GB:.1f} GB, used {torch.cuda.memory_allocated(device) / GB:.1f} GB, free {torch.cuda.mem_get_info(device)[0] / GB:.1f} GB, trims {run.trims}", flush=True)
-                tape.push(video.cpu())
-                if driving is None:
-                    sound.append(audio.cpu())
-                preview = latent_preview_image(video) if live_preview != "off" else None
-                if preview is not None and panels:
-                    send_panel_preview(panels, preview)
-                    preview = None
-                progress.update_absolute(chunk + 1, preview=preview)
+            if check_words and driving is None and any(said for said, _ in words):
+                path = folder_paths.get_full_path("audio_encoders", whisper_name)
+                if path is None:
+                    print(f"{LOG} no word check: {whisper_name} is not in models/audio_encoders", flush=True)
+                else:
+                    checker = realita_words.WordCheck(path, device)
+
+            def make_part(first, stop):
+                """The latents of the chunks of one motion prompt. The last chunk is not in the history yet."""
+                made = []
+                for chunk in range(first, stop):
+                    clean = None if driving is None or driving[chunk] is None else driving[chunk].to(device)
+                    video, audio = rs.sample_chunk(run, chunk, clean, steps, noise)
+                    if chunk + 1 < stop:
+                        run.commit(chunk, video, audio)
+                    if os.environ.get("REALITA_DEBUG"):
+                        print(f"{LOG} chunk {chunk}: pool {torch.cuda.memory_reserved(device) / GB:.1f} GB, used {torch.cuda.memory_allocated(device) / GB:.1f} GB, free {torch.cuda.mem_get_info(device)[0] / GB:.1f} GB, trims {run.trims}", flush=True)
+                    made.append((video.cpu(), audio.cpu()))
+                    preview = latent_preview_image(video) if live_preview != "off" else None
+                    if preview is not None and panels:
+                        send_panel_preview(panels, preview)
+                        preview = None
+                    progress.update_absolute(chunk + 1, preview=preview)
+                return made
+
+            for part, first in enumerate(starts):
+                stop = starts[part + 1] if part + 1 < len(starts) else len(plan)
+                said, language = words[part]
+                if checker is None or not said:
+                    made = make_part(first, stop)
+                else:
+                    state, tries = run.snapshot(part), []
+                    while True:
+                        made = make_part(first, stop)
+                        t1, lost = time.perf_counter(), []
+                        try:
+                            before = sound[-1:]  # the decoder needs some sound before the part
+                            wave = decode_audio(audio_vae, torch.cat(before + [audio for _, audio in made], dim=-1))[:, sum(a.shape[-1] for a in before) * HOP:]
+                            lost = checker.lost(mono_16k({"waveform": wave[None], "sample_rate": SAMPLE_RATE}), said, language)
+                        except mm.InterruptProcessingException:
+                            raise
+                        except Exception as error:  # the video is worth more than its check
+                            print(f"{LOG} the word check stopped, the video goes on without it: {type(error).__name__}: {error}", flush=True)
+                            checker = None
+                        mm.load_models_gpu([model], memory_required=working)  # what had to make room comes back
+                        checked["seconds"] += time.perf_counter() - t1
+                        # the same single word twice: Whisper spells it in another way
+                        done = not lost or len(tries) == WORD_REPEATS or (len(lost) == 1 and any(lost == other[0] for other in tries))
+                        tries.append((lost, made, generator.get_state()))
+                        if lost:
+                            print(f"{LOG} part {part + 1}: not heard: {', '.join(lost)}{'' if done else ' - made again'}", flush=True)
+                        if done:
+                            break
+                        run.restore(state)
+                    lost, best, after = min(tries, key=lambda t: sum(len(word) for word in t[0]))
+                    if best is not made:
+                        made = best
+                        generator.set_state(after)  # the video goes on as if the other tries had not happened
+                        run.restore(state)
+                        for chunk in range(first, stop - 1):
+                            run.commit(chunk, *(t.to(device) for t in made[chunk - first]))
+                    checked["parts"] += 1
+                    checked["made_again"] += len(tries) - 1
+                    if lost:
+                        checked["lost"][part + 1] = lost
+                if stop < len(plan):
+                    run.commit(stop - 1, *(t.to(device) for t in made[-1]))
+                for video, audio in made:
+                    tape.push(video)
+                    if driving is None:
+                        sound.append(audio)
             if cuda:
                 torch.cuda.synchronize(device)
             sample_seconds = time.perf_counter() - t0
             sample_peak = torch.cuda.max_memory_allocated(device) / GB if cuda else None
+            if checker is not None:
+                print(f"{LOG} word check: {checked['parts']} parts, {checked['made_again']} made again, {len(checked['lost'])} still with missing words, {checked['seconds']:.1f} s", flush=True)
+                checker.close()
             run.close()
             mm.soft_empty_cache()
 
@@ -491,6 +575,7 @@ class SERealitaSampler:
             raise
         finally:
             run.close()
+            checker = None
             for path in (silent, wav):
                 if os.path.exists(path):
                     os.remove(path)
@@ -501,7 +586,7 @@ class SERealitaSampler:
                   "history": "GPU" if on_gpu else "system RAM", "history_type": history_type, "history_gb": round(kv / GB, 2), "history_rows": rows,
                   "encode_seconds": round(encode_seconds, 2), "sample_seconds": round(sample_seconds, 2),
                   "pass_seconds": {k: round(v, 2) for k, v in run.seconds.items()}, "decode_seconds": round(decode_seconds, 2),
-                  "pool_trims": run.trims,
+                  "pool_trims": run.trims, "word_check": None if checked["parts"] == 0 else {**checked, "seconds": round(checked["seconds"], 2)},
                   "total_seconds": round(time.perf_counter() - started, 2),
                   "sample_peak_vram_gb": None if sample_peak is None else round(sample_peak, 2),
                   "peak_vram_gb": round(torch.cuda.max_memory_allocated(device) / GB, 2) if cuda else None, "path": output}

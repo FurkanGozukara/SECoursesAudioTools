@@ -40,6 +40,7 @@ from comfy_api.latest import InputImpl
 from .avatarforever_nodes import AvatarPreview, send_panel_preview
 from .h3_streaming_nodes import FFmpegWriter, mux_audio, write_wav
 from .longcat_avatar_nodes import ATTENTION_MODES, _entry_path, _load_audio_file, _load_image_file, kitchen_long_attention
+from .realita_script import ask_without_copying
 from .vidu_s3_model import (BODY_AUDIO, HEAD_AUDIO, BackboneState, DACAudioEncoder, RefinerState, T5GemmaEncoder,
                             ViduS3Backbone, ViduS3Refiner)
 
@@ -457,6 +458,12 @@ FRAMING: eye-level horizontal medium shot, framing <Subject1> from just above th
 
 Rules: SUBJECT starts with "The man", "The woman", "The boy", "The girl" or "The person", exactly as the photo shows, then the hair, the face (glasses, beard, eye colour) and the clothing and accessories. SCENE names the place and its main objects with their positions (screen-left, screen-right, foreground). STYLE says what the image is (a photorealistic photo, an illustration, a 3D render, a painting), its look and its light. FRAMING gives the camera angle, the shot size and what the frame shows from top to bottom. Plain English, one line each, no names, nothing you cannot see."""
 DESCRIBE_KEYS = ("SUBJECT", "SCENE", "STYLE", "FRAMING")
+EXAMPLE_PHRASES = ("tortoiseshell", "burgundy tie", "city view", "wooden bookcase", "green desk lamp", "navy suit jacket", "warm lamp glow",
+                   "window on the left", "corporate interview")
+BLANK_FORM = """SUBJECT: The [man, woman, boy, girl or person] from the first frame, with [hair], [clean-shaven face, stubble or beard], [glasses] and [eye colour] eyes, wearing [clothing and accessories].
+SCENE: The same [place] from the first frame: [main objects, each with its position].
+STYLE: A [photorealistic, drawn, painted or 3D rendered] ORIENTATION [kind of picture], with [light] and [look of the background].
+FRAMING: [camera height] ORIENTATION [shot size], framing <Subject1> from [upper edge] to [the part of the body or the object at the lower edge of the picture]"""
 SUBJECT_WORDS = {"man": "his", "boy": "his", "gentleman": "his", "woman": "her", "girl": "her", "lady": "her"}
 
 
@@ -470,8 +477,8 @@ def describe_photo(clip, image):
         size = (max(32, round(w * scale / 32) * 32), max(32, round(h * scale / 32) * 32))
         pil = to_pil(frame).resize(size, Image.Resampling.LANCZOS)
         frame = torch.from_numpy(np.asarray(pil).astype(np.float32) / 255.0)[None]
-    answer = TextGenerateV2.execute(clip=clip, prompt=DESCRIBE, max_length=420, sampling_mode={"sampling_mode": "off"},
-                                    thinking=False, images={"image1": frame}).args[0]
+    answer = ask_without_copying(DESCRIBE, EXAMPLE_PHRASES, BLANK_FORM.replace("ORIENTATION", "horizontal" if w > h else "vertical" if h > w else "square"), lambda prompt: TextGenerateV2.execute(
+        clip=clip, prompt=prompt, max_length=420, sampling_mode={"sampling_mode": "off"}, thinking=False, images={"image1": frame}).args[0])
     answer = re.sub(r"<think>.*?</think>", "", answer, flags=re.S)
     found = {}
     for key in DESCRIBE_KEYS:

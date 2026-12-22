@@ -1,6 +1,7 @@
 """CPU checks for the Realita script format, chunk layout, picture policy, sound windows and the memory plan."""
 import json
 import math
+import re
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -11,6 +12,7 @@ from PIL import Image
 from custom_nodes.SECoursesAudioTools import realita_nodes as rn
 from custom_nodes.SECoursesAudioTools import realita_script as rw
 from custom_nodes.SECoursesAudioTools import realita_stream as rs
+from custom_nodes.SECoursesAudioTools import realita_words as ww
 
 GB = 1024 ** 3
 
@@ -148,22 +150,45 @@ class RealitaTests(unittest.TestCase):
         self.assertEqual(" ".join(w for _, w, _ in segments).split(), text.replace("[points to the left] ", "").split())
         self.assertEqual([d for _, _, d in segments if d], ["points to the left"])
         for chunks, words, _ in segments:
-            self.assertLessEqual(rw.units(words, "English"), 10)
+            self.assertLessEqual(rw.units(words, "English"), 17)
             self.assertGreaterEqual(chunks * rw.CHUNK_SECONDS * 2.9 + 1, rw.units(words, "English"))
         slow, fast = (sum(c for c, _, _ in rw.speech_segments(text, "English", s)) for s in ("slow", "fast"))
         self.assertGreater(slow, fast)
         with self.assertRaises(ValueError):
             rw.speech_segments("  ", "English")
 
-    def test_speech_has_the_density_of_the_official_scripts(self):
-        """2.3 to 2.9 English words a second in every stretch: spare time becomes silence with an open mouth."""
+    def test_parts_are_whole_sentences_with_room_for_every_word(self):
+        """Measured: in tightly filled parts Realita loses the words around the borders, and a border inside a sentence is a silence in it."""
+        text = ("[unfolds his arms] Welcome to the workshop. Before you touch a machine, remember three rules. [raises one finger] One: put on your safety glasses, every time. "
+                "[touches his sleeve] Two: roll up loose sleeves and keep cloth away from moving parts. Three: switch the machine off and wait until it stops before you clear anything. "
+                "The red stop button is always within reach. Find it first. If you are not sure, ask me. A question takes a minute. An accident takes much longer.")
+        segments = rw.speech_segments(text, "English")
+        self.assertTrue(all(4 <= c <= 8 for c, _, _ in segments), segments)
+        for chunks, words, _ in segments:
+            self.assertIn(words[-1], ".!?")
+            tokens = words.split()
+            spoken = (sum(rw.speech_seconds(t, "English") for t in tokens) + sum(rw.pause(t) for t in tokens[:-1])) / 1.3
+            self.assertGreaterEqual(chunks * rw.CHUNK_SECONDS - spoken, 0.85, words)
+        self.assertEqual(segments[0][2], "unfolds his arms")
+        long = ("When you come back from the workshop in the evening and the machines have all been switched off for the night, please remember to close "
+                "the windows on both sides of the hall and to put the keys back into the small box behind the door.")
+        cut = rw.speech_segments(long, "English")
+        self.assertTrue(len(cut) > 2 and all(c <= 9 for c, _, _ in cut), cut)
+        self.assertIn("night,", [w.split()[-1] for _, w, _ in cut])
+        self.assertEqual(" ".join(w for _, w, _ in cut), long)
+        counted = rw.speech_segments("[raises one finger] One. [raises two fingers] Two. [raises three fingers] Three.", "English")
+        self.assertEqual(", then ".join(d for _, _, d in counted), "raises one finger, then raises two fingers, then raises three fingers")
+        self.assertEqual(rw.speech_segments("[waves] [smiles] Hello!", "English"), [(3, "", "waves"), (4, "Hello!", "smiles")])
+
+    def test_speech_keeps_a_natural_pace(self):
+        """Room for every word, but no long silences: they leave an open mouth."""
         text = ("Good morning, team. Please put on your safety glasses first. Check that the guard is closed, and tie back loose sleeves. "
                 "Never reach across a moving blade. Wait until it stops! Any questions? Ask me now. A question takes a minute, an accident takes a year. ") * 3
         segments = rw.speech_segments(text, "English")
         words = [rw.units(w, "English") for _, w, _ in segments]
         for i in range(len(segments) - 5):
             rate = sum(words[i:i + 6]) / (sum(c for c, _, _ in segments[i:i + 6]) * rw.CHUNK_SECONDS)
-            self.assertTrue(2.2 < rate < 3.0, (i, rate))
+            self.assertTrue(1.7 < rate < 2.6, (i, rate))
         self.assertGreater(rw.speech_seconds("Afyonkarahisarlılaştıramadıklarımızdan mısınız", "Turkish"), rw.speech_seconds("Are you there", "English"))
         self.assertGreater(rw.speech_seconds("1998", "English"), 1.0)
 
@@ -174,7 +199,101 @@ class RealitaTests(unittest.TestCase):
         self.assertIn("Initially his right hand is raised", free)
         self.assertRegex(free, r"right index finger|opens both hands")
         self.assertNotRegex(busy, r"index finger|both hands|right hand|left hand")
+        away = json.dumps(rw.build_script("Ref2VA", segments, {**self.DESC, "HANDS": "Both hands are outside the frame."}, level="lively")["segments"])
+        self.assertNotRegex(away, r"index finger|both hands|right hand|left hand")
         self.assertIn("arms are crossed", busy)
+
+    def test_a_description_that_repeats_the_format_example_is_asked_again(self):
+        """Qwen once put the desk lamp and the bookcase of the example into the description of another photo, and the video moved there."""
+        from custom_nodes.SECoursesAudioTools import vidu_s3_nodes as vn
+        for module in (rw, vn):
+            example = module.DESCRIBE.split("Format example")[1].split("Rules:")[0].lower()
+            self.assertTrue(all(phrase in example for phrase in module.EXAMPLE_PHRASES))
+            asked = []
+
+            def ask(prompt, answers=["SCENE: a green desk lamp", "SCENE: a [park]"]):
+                asked.append(prompt)
+                return answers[len(asked) - 1]
+            self.assertEqual(rw.ask_without_copying(module.DESCRIBE, module.EXAMPLE_PHRASES, module.BLANK_FORM, ask), "SCENE: a park")
+            self.assertEqual(asked[0], module.DESCRIBE)
+            self.assertNotIn("example", asked[1])
+            self.assertFalse([phrase for phrase in module.EXAMPLE_PHRASES if phrase in asked[1].lower()])
+            self.assertEqual(re.findall(r"^([A-Z]+): ", module.BLANK_FORM, flags=re.M), list(module.DESCRIBE_KEYS))
+            self.assertTrue(asked[1].startswith("Look at this photo.") and "\n\nRules:" in asked[1] and "FRAMING: ..." in asked[1])
+            asked.clear()
+            self.assertEqual(rw.ask_without_copying(module.DESCRIBE, module.EXAMPLE_PHRASES, module.BLANK_FORM, lambda p: asked.append(p) or "SCENE: a beach"), "SCENE: a beach")
+            self.assertEqual(len(asked), 1)
+
+    def test_a_long_voice_clip_is_cut_in_a_pause(self):
+        wave = torch.ones(2, 60 * 1000)
+        wave[:, 13_400:13_600] = 0
+        self.assertEqual(rn.voice_clip(wave[:, :15_000], 1000).shape, (2, 15_000))
+        end = rn.voice_clip(wave, 1000).shape[-1]
+        self.assertTrue(13_400 < end <= 13_600, end)
+
+    def test_hands_on_a_desk_are_never_a_close_shot(self):
+        lines = "SUBJECT: man\nLOOK: He smiles.\nSCENE: An office.\nLOWEST: chest\nFRAMING: subject in the center\nSHORT: in a suit\nHANDS: {}\nOTHERS: none"
+        self.assertEqual(rw.parse_description(lines.format("His hands rest on the wooden desk."), False)["SHOT"], "vertical medium shot")
+        self.assertEqual(rw.parse_description(lines.format("His right hand is raised beside his face."), False)["SHOT"], "vertical medium close-up")
+        self.assertEqual(rw.parse_description(lines.format("Both hands are outside the frame, below the desk."), False)["SHOT"], "vertical medium close-up")
+
+    def test_a_part_can_be_made_again_from_the_same_history(self):
+        """Every chunk must read the rows of the chunks it expects, also after a part was made twice."""
+        for starts, count in (((0,), 9), ((0, 5, 10), 15), ((0, 1, 2, 9, 10), 24), ((0, 8, 12), 21)):
+            frames = count * rs.CHUNK_FRAMES + rs.TAIL_FRAMES
+            plan = rs.StreamPlan(rs.video_latents(frames), 4, 4, rs.audio_latents(frames), starts)
+            slab = rs.HistorySlab(plan, 1, 1, 2, 1, 1, "cpu", "bf16", compute_dtype=torch.float32)
+            made = {}  # chunk -> how it was made last
+
+            def commit(chunk, number):
+                for kind, rows in zip(("video", "audio"), plan.rows(chunk)):
+                    first, _ = slab.claim(kind, chunk, rows)
+                    for block in slab.store:
+                        block[0][:, first:first + rows] = number
+                made[chunk] = number
+
+            def look(chunk):
+                for key in plan.history(chunk):
+                    first, rows = slab.entries[key]
+                    for block in slab.store:
+                        self.assertTrue(bool((block[0][:, first:first + rows] == made[key[1]]).all()), (starts, chunk, key))
+
+            number = 0
+            for part, first in enumerate(starts):
+                stop = (starts + (count,))[part + 1]
+                state, before = slab.snapshot(), dict(made)
+                for attempt in range(3):
+                    if attempt:
+                        slab.restore(state)
+                        made.clear()
+                        made.update(before)
+                    for chunk in range(first, stop):
+                        look(chunk)
+                        number += 1
+                        if chunk + 1 < stop:
+                            commit(chunk, number)
+                if stop < count:
+                    commit(stop - 1, number)
+
+    def test_word_check_tells_lost_words_from_other_spellings(self):
+        def lost(expected, heard, low=(), spaces=True):
+            words = expected.split() if spaces else list(expected)
+            return ww.lost_words([(word, 0.0001 if word.strip(".,:?!") in low else 0.5) for word in words], heard, spaces)
+
+        text = "Our planner puts every task, every deadline and every person on one page."
+        self.assertEqual(lost(text, text), [])
+        self.assertEqual(lost(text, "Our planner puts every deadline and every person on one page.", ["task"]), ["task,"])
+        self.assertEqual(lost(text, "Our plan retasks every deadline and every person on one page.", ["planner", "puts", "task"])[0], "puts")
+        self.assertEqual(lost("until it stops before you clear anything.", "That's clear before you clear anything.", ["until", "stops"]), ["until", "stops"])
+        self.assertEqual(lost("Two: roll up loose sleeves", "2. Roll up loose sleeves", ["Two"]), [])
+        self.assertEqual(lost("Two: roll up loose sleeves", "Roll up loose sleeves", ["Two"]), ["Two:"])
+        self.assertEqual(lost("I am Furkan Gözükara today", "I am Furkan Gazakara today", ["Gözükara"]), [])
+        self.assertEqual(lost("Merhaba, bugün çok güzel", "merhaba bugun cok güzel", ["bugün", "çok"]), [])
+        self.assertEqual(lost("只要认准北方就不会迷路", "就不会迷方", "只要认准北方路", False), ["只要认准北方"])
+        self.assertEqual(ww.lost_words([("我", 0.96), ("接着", 0.99), ("写", 0.93), ("她", 0.05), ("敲", 0.76), ("门", 0.62)], "我接着写", False), ["她敲门"])
+        self.assertEqual(lost("北极星在右舷我们正朝西航行", "北极星在右线我们正朝西航行", "舷", False), [])
+        self.assertEqual(ww.spoken_words("He nods. <S1> says <d>[Polish] Dzień dobry.</d> then <d>[Polish] Tak.</d>"), ("Dzień dobry. Tak.", "Polish"))
+        self.assertEqual(ww.spoken_words("<Subject 1> stays silent."), ("", "English"))
 
     def test_languages(self):
         for text, language in (("Merhaba, bu videoda ne var ve nasıl çalışıyor", "Turkish"), ("这是一个测试，我们开始吧。", "Chinese"), ("これはテストです", "Japanese"),
@@ -231,7 +350,7 @@ class RealitaTests(unittest.TestCase):
         self.assertEqual({k: found[k] for k in self.DESC}, self.DESC)
         self.assertIsNone(rw.parse_description("I cannot do this."))
         for lowest, wide, shot in (("Feet", True, "horizontal full-body shot"), ("the knees", False, "vertical medium long shot"), ("chest", True, "horizontal medium close-up"), ("unclear", True, "")):
-            found = rw.parse_description(answer.replace("** waist", f"** {lowest}"), wide)
+            found = rw.parse_description(answer.replace("** waist", f"** {lowest}").replace(self.DESC["HANDS"], "Both hands are outside the frame."), wide)
             self.assertEqual(found["SHOT"], shot)
             text = rw.build_script("Ref2VA", [(5, "Hello there.", None)], found)["segments"][0]["motion_text"]
             self.assertIn(f"A {shot} frames" if shot else "The fixed shot of <Picture 1> frames", text)

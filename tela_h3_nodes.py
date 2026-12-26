@@ -500,6 +500,8 @@ def image_pack_plan(pack, prompt, width, height, size_mode, work):
     MiniMaxH3ImageConditioning encodes them (short edge within 1024-2048), and the result size SEH3ImageGalleryEncode picks."""
     from .fibo2_nodes import gallery_images
     from .minimax_h3_image_nodes import SIZE_MODES, result_size
+    if pack.get("h3_source"):
+        raise ValueError("The Tela engine does text to image and gallery edits. Switch USE TELA H3 ENGINE off for Image to image, Inpaint and Outpaint.")
     images = gallery_images(pack)
     if len(images) > 16:
         raise ValueError("MiniMax H3 Image takes at most 16 images.")

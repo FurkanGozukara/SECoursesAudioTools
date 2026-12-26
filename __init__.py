@@ -9,6 +9,10 @@ from .musubi_lora_keys import install as _install_musubi_lora_keys
 
 _install_musubi_lora_keys()
 
+from .h3_image_batch import install as _install_h3_image_batch
+
+_install_h3_image_batch()
+
 from .qwen_image21_nodes import (
     NODE_CLASS_MAPPINGS as QWEN21_NODE_CLASS_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS as QWEN21_NODE_DISPLAY_NAME_MAPPINGS,

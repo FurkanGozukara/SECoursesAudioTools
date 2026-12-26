@@ -15,7 +15,9 @@ from pathlib import Path
 
 import torch
 
-from .fibo2_nodes import CHOICE, WEIGHT, gallery_images
+from .fibo2_nodes import CHOICE, INIT_REF, WEIGHT, gallery_images
+from .minimax_h3_image_source import (IMG2IMG, NODE_CLASS_MAPPINGS as SOURCE_CLASSES, NODE_DISPLAY_NAME_MAPPINGS as SOURCE_NAMES, OUTPAINT,
+                                     fill_prompt, scene_request)
 
 PE_DIR = Path(__file__).resolve().parent / "assets" / "minimax_h3_image_pe"
 ENHANCE_MODES = ["On: official enhancer with reasoning (best)", "On: fast enhancer without reasoning",
@@ -43,9 +45,9 @@ def read_pe(name):
     return (PE_DIR / name).read_text(encoding="utf-8").replace("\r\n", "\n")
 
 
-def prepare_prompt(text, seed, image_count):
+def prepare_prompt(text, seed, image_count, has_source=False):
     """Seeded {a|b} choices, (word:1.2) weights removed (the encoders read them literally), and the gallery's @image1 as
-    the <Picture 1> label MiniMax H3 Image uses."""
+    the <Picture 1> label MiniMax H3 Image uses. With a source photo, @init is <Picture 1> and the gallery follows it."""
     text = text if isinstance(text, str) else ""
     rng = random.Random(seed)
     while CHOICE.search(text):
@@ -58,9 +60,22 @@ def prepare_prompt(text, seed, image_count):
         number = int(match.group(1))
         if not 1 <= number <= image_count:
             raise ValueError(f"@image{number} has no matching gallery image. Update the prompt after removing or reordering cards.")
-        return f"<Picture {number}>"
+        return f"<Picture {number + int(has_source)}>"
 
-    return IMAGE_REF.sub(label, text).strip()
+    text = IMAGE_REF.sub(label, text)
+    if INIT_REF.search(text):
+        if not has_source:
+            raise ValueError("@init is the source photo: choose Image to image, Inpaint or Outpaint as the task, or use @image1 for a gallery image.")
+        text = INIT_REF.sub("<Picture 1>", text)
+    return text.strip()
+
+
+def task_images(references):
+    """The images the model sees, in <Picture N> order: the photo of a fill task, then the gallery images. Image to image
+    starts from the photo's latent instead: as a reference too, the photo would hold the result back at every strength."""
+    source = references.get("h3_source")
+    images = gallery_images(references)
+    return ([source["picture"]] if source and source["task"] != IMG2IMG else []) + images, source
 
 
 def reduced_ratio(width, height):
@@ -135,15 +150,26 @@ def edit_message(instruction, images, aspect_selection, thinking=True):
     return "<|im_start|>user\n" + "".join(parts) + "<|im_end|>\n<|im_start|>assistant\n" + think
 
 
-def run_enhancer(clip, prompt, images, seed, thinking=True):
-    """Runs the official enhancer: returns (caption, aspect ratio string or None, raw answer)."""
+def scene_message(instruction, images, request, thinking=True):
+    """The tasks on a source photo: the image model needs a description of the finished picture, not an instruction.
+    request is (task, one label per image, rules) from scene_request."""
+    text, labels, rules = request
+    for label in labels:
+        text += f"{label}\n{VISION_START}{IMAGE_PAD}{VISION_END}\n"
+    text += f"\nThe user's request, in any language (JSON string):\n{json.dumps(instruction, ensure_ascii=False)}\n\n{rules}"
+    think = "<think>\n" if thinking else "<think>\n\n</think>\n\n"
+    return "<|im_start|>user\n" + text + "<|im_end|>\n<|im_start|>assistant\n" + think
+
+
+def run_enhancer(clip, prompt, images, seed, thinking=True, message=edit_message, selection="adaptive"):
+    """Runs the official enhancer (or the scene writer of the source photo tasks): returns (caption, aspect ratio string or None, raw answer)."""
     from comfy_extras.nodes_textgen import TextGenerateV2
 
     sampling = dict(SAMPLING, seed=int(seed) % 0xffffffffffffffff)
     if images:
         vision_mp = min(1.0, 4.0 / len(images))
         vision = {f"image{i + 1}": scaled_for_vision(image, vision_mp) for i, image in enumerate(images)}
-        result = TextGenerateV2.execute(clip=clip, prompt=edit_message(prompt, images, "adaptive", thinking), max_length=MAX_TOKENS,
+        result = TextGenerateV2.execute(clip=clip, prompt=message(prompt, images, selection, thinking), max_length=MAX_TOKENS,
                                         sampling_mode=sampling, thinking=thinking, images=vision, mtp=ENHANCER_MTP)
         ratio_key = "target_aspect_ratio"
     else:
@@ -157,17 +183,17 @@ def run_enhancer(clip, prompt, images, seed, thinking=True):
     return parsed["expanded_caption"].strip(), parsed.get(ratio_key) or parsed.get("aspect_ratio"), answer
 
 
-def enhance_prompt(enhance, clip, prompt, images, seed, node):
+def enhance_prompt(enhance, clip, prompt, images, seed, node, **message):
     """(prompt the model receives, enhancer aspect ratio or None) for an ENHANCE_MODES choice."""
     if enhance not in ENHANCE_MODES:
         raise ValueError(f"Unknown enhancer mode: {enhance}")
     if enhance == ENHANCE_MODES[2]:
         return prompt, None
-    caption, ratio, answer = run_enhancer(clip, prompt, images, seed, thinking=enhance == ENHANCE_MODES[0])
+    caption, ratio, answer = run_enhancer(clip, prompt, images, seed, thinking=enhance == ENHANCE_MODES[0], **message)
     if caption is None and enhance == ENHANCE_MODES[0]:
         # Seen on edits: the reasoning ran out of tokens or ended without the JSON answer. The fast mode still answers.
         print(f"[{node}] the reasoning enhancer gave no caption, so the fast enhancer writes it. Answer: {answer[-300:]!r}", flush=True)
-        caption, ratio, answer = run_enhancer(clip, prompt, images, seed, thinking=False)
+        caption, ratio, answer = run_enhancer(clip, prompt, images, seed, thinking=False, **message)
     if caption is None:
         print(f"[{node}] the enhancer gave no caption, so your prompt is used as written. Answer: {answer[-600:]!r}", flush=True)
         return prompt, None
@@ -214,14 +240,25 @@ class SEH3ImagePromptEnhance:
         return ["enhancer_clip"] if enhance != ENHANCE_MODES[2] and enhancer_clip is None else []
 
     def run(self, references, enhance, seed, enhancer_clip=None, text_to_image_only=False):
-        images = gallery_images(references)
+        images, source = task_images(references)
         if text_to_image_only and images:
             raise ValueError("This preset is text to image only (KJNodes empty image). Remove the gallery images, or use the "
                              "MiniMax H3 Image Image Edit preset to edit them.")
-        prompt = prepare_prompt(references.get("prompt", ""), seed, len(images))
+        text, has_source = references.get("prompt", ""), source is not None and source["task"] != IMG2IMG
+        if source and not has_source and isinstance(text, str):
+            text = INIT_REF.sub("the photo", text)
+        prompt = prepare_prompt(text, seed, len(images) - int(has_source), has_source)
+        if not prompt and source and source["task"] == OUTPAINT:
+            prompt = "The same scene continues naturally beyond the old edges of the photo."
         if not prompt:
             raise ValueError("Write a prompt first: what to create, or for images, what to change.")
-        prompt, ratio = enhance_prompt(enhance, enhancer_clip, prompt, images, seed, "SEH3ImagePromptEnhance")
+        if source:
+            views, request = scene_request(source, images, old_photo=enhance == ENHANCE_MODES[0])
+            prompt, ratio = enhance_prompt(enhance, enhancer_clip, prompt, views, seed, "SEH3ImagePromptEnhance", message=scene_message, selection=request)[0], None
+            if has_source:
+                prompt = fill_prompt(prompt)
+        else:
+            prompt, ratio = enhance_prompt(enhance, enhancer_clip, prompt, images, seed, "SEH3ImagePromptEnhance")
         print(f"[SEH3ImagePromptEnhance] {len(images)} image(s), aspect {ratio or 'from size'}; prompt: {prompt[:400]!r}", flush=True)
         return (dict(references, prompt=prompt, h3_image_aspect=ratio), prompt)
 
@@ -242,8 +279,8 @@ class SEH3ImageGalleryEncode:
             },
         }
 
-    RETURN_TYPES = ("CONDITIONING", "LATENT")
-    RETURN_NAMES = ("positive", "latent")
+    RETURN_TYPES = ("CONDITIONING", "LATENT", "INT")
+    RETURN_NAMES = ("positive", "latent", "start_step")
     FUNCTION = "encode"
     CATEGORY = "SECourses/MiniMax H3 Image"
     DESCRIPTION = ("MiniMax H3 Image conditioning from the gallery with ComfyUI's native MiniMax H3 Image Conditioning: text to image "
@@ -253,15 +290,24 @@ class SEH3ImageGalleryEncode:
     def encode(self, clip, vae, references, width, height, size_mode, batch_size=1):
         from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageConditioning
 
-        images = gallery_images(references)
-        width, height = result_size(size_mode, references.get("h3_image_aspect"), images[0] if images else None, width, height)
+        images, source = task_images(references)
+        if source:
+            width, height = source["width"], source["height"]
+        else:
+            width, height = result_size(size_mode, references.get("h3_image_aspect"), images[0] if images else None, width, height)
         positive, latent = MiniMaxH3ImageConditioning.execute(
             clip=clip, prompt=references.get("prompt", ""), width=width, height=height, vae=vae,
             images={f"image_{i + 1}": image for i, image in enumerate(images)}).args
+        start_step = 0
+        if source:
+            latent = {"samples": vae.encode(source["canvas"])}
+            if "noise_mask" in source:
+                latent["noise_mask"] = source["noise_mask"]
+            start_step = min(5, round(6 * (1 - source["strength"]))) if source["task"] == IMG2IMG else 0
         if batch_size > 1:
             latent = dict(latent, samples=latent["samples"].repeat(int(batch_size), *([1] * (latent["samples"].ndim - 1))))
         print(f"[SEH3ImageGalleryEncode] {width}x{height} ({width * height / 1e6:.1f} MP), {len(images)} image(s), batch {batch_size}", flush=True)
-        return (positive, latent)
+        return (positive, latent, start_step)
 
 
 class SEH3ImageSwarmEnhance:
@@ -305,9 +351,10 @@ class SEH3ImageSwarmEnhance:
         return (prompt, width, height)
 
 
-NODE_CLASS_MAPPINGS = {cls.__name__: cls for cls in (SEH3ImagePromptEnhance, SEH3ImageGalleryEncode, SEH3ImageSwarmEnhance)}
+NODE_CLASS_MAPPINGS = {cls.__name__: cls for cls in (SEH3ImagePromptEnhance, SEH3ImageGalleryEncode, SEH3ImageSwarmEnhance)} | SOURCE_CLASSES
 NODE_DISPLAY_NAME_MAPPINGS = {
     "SEH3ImagePromptEnhance": "MiniMax H3 Image Prompt Enhance (Gallery)",
     "SEH3ImageGalleryEncode": "MiniMax H3 Image Gallery Encode",
     "SEH3ImageSwarmEnhance": "MiniMax H3 Image Prompt Enhance (SwarmUI)",
+    **SOURCE_NAMES,
 }

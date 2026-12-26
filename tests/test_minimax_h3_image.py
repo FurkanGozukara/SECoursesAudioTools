@@ -223,7 +223,7 @@ class EncodeTests(unittest.TestCase):
             return io.NodeOutput([[torch.zeros(1), {}]], {"samples": torch.zeros(1, 24, 1, height // 16, width // 16)})
 
         with patch("comfy_extras.nodes_minimax_h3.MiniMaxH3ImageConditioning.execute", side_effect=fake_conditioning):
-            _, latent = h3i.SEH3ImageGalleryEncode().encode(None, None, refs, width, height, mode, batch)
+            _, latent, _ = h3i.SEH3ImageGalleryEncode().encode(None, None, refs, width, height, mode, batch)
         return seen, latent
 
     def test_auto_uses_the_enhancer_ratio_at_the_megapixels(self):

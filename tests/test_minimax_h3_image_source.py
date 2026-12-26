@@ -155,6 +155,23 @@ class PackTests(unittest.TestCase):
         self.assertEqual((pack["prompt"], len(pack["image_tensors"]), pack["h3_source"]["task"]), ("a red car", 1, INPAINT))
 
 
+class NoiseSeedTests(unittest.TestCase):
+    def test_pictures_move_the_seed_and_the_same_run_repeats(self):
+        one, other = photo(640, 480), photo(640, 480) * 0.5
+        self.assertEqual(h3i.noise_seed(5, {"prompt": "a fox"}), 5)
+        first = h3i.noise_seed(5, {"image_tensors": [one]})
+        self.assertNotEqual(first, 5)
+        self.assertEqual(first, h3i.noise_seed(5, {"image_tensors": [one.clone()]}))
+        self.assertEqual(first + 1, h3i.noise_seed(6, {"image_tensors": [one]}))
+        self.assertNotEqual(first, h3i.noise_seed(5, {"image_tensors": [other]}))
+        self.assertLess(h3i.noise_seed(2 ** 64 - 1, {"image_tensors": [one]}), 2 ** 63)
+
+    def test_the_photo_of_a_task_counts(self):
+        for task in (src.IMG2IMG, src.INPAINT):
+            pack = {"h3_source": {"task": task, "canvas": photo(640, 480), "picture": photo(640, 480)}}
+            self.assertNotEqual(h3i.noise_seed(5, pack), 5)
+
+
 class SceneWriterTests(unittest.TestCase):
     """Each source photo task gives the writer its own images, labels and rules, and only the fill tasks get the LoRA's prompt."""
 
@@ -163,7 +180,7 @@ class SceneWriterTests(unittest.TestCase):
         source = src.make_source(photo(640, 480), mask, task, 512 * 512, 0.8, (25, 0, 0, 0))
         pack = {"prompt": text, "image_tensors": [torch.full((1, 64, 64, 3), 0.5)] * gallery, "h3_source": source}
         with patch.object(h3i, "enhance_prompt", return_value=("A finished picture.", "1:1")) as writer:
-            out, prompt = h3i.SEH3ImagePromptEnhance().run(pack, h3i.ENHANCE_MODES[mode], 1, enhancer_clip=object())
+            out, prompt, _ = h3i.SEH3ImagePromptEnhance().run(pack, h3i.ENHANCE_MODES[mode], 1, enhancer_clip=object())
         return writer.call_args, out, prompt
 
     def test_image_to_image_shows_the_photo_and_numbers_the_gallery_from_1(self):

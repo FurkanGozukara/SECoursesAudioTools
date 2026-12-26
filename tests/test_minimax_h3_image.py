@@ -122,13 +122,13 @@ class NodeTests(FakeEnhancer):
         self.assertTrue(self.calls[1]["prompt"].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
 
     def test_off_passes_the_prompt(self):
-        pack, prompt = h3i.SEH3ImagePromptEnhance().run({"prompt": "A {fox|fox} (sleeping:1.2)"}, h3i.ENHANCE_MODES[2], 3)
+        pack, prompt, _ = h3i.SEH3ImagePromptEnhance().run({"prompt": "A {fox|fox} (sleeping:1.2)"}, h3i.ENHANCE_MODES[2], 3)
         self.assertEqual(prompt, "A fox sleeping")
         self.assertIsNone(pack["h3_image_aspect"])
         self.assertEqual(self.calls, [])
 
     def test_text_to_image_uses_the_official_t2i_request(self):
-        pack, prompt = h3i.SEH3ImagePromptEnhance().run({"prompt": "a fox"}, h3i.ENHANCE_MODES[0], 5, enhancer_clip=object())
+        pack, prompt, _ = h3i.SEH3ImagePromptEnhance().run({"prompt": "a fox"}, h3i.ENHANCE_MODES[0], 5, enhancer_clip=object())
         self.assertEqual((prompt, pack["h3_image_aspect"]), ("A detailed caption.", "16:9"))
         call = self.calls[0]
         self.assertTrue(call["prompt"].endswith("input_text: a fox\noutput_text:\n"))
@@ -142,7 +142,7 @@ class NodeTests(FakeEnhancer):
 
     def test_edit_uses_the_gallery_images(self):
         refs = {"prompt": "Turn @image1 into winter", "image_tensors": [image(3000, 2000), image(640, 480)]}
-        pack, prompt = h3i.SEH3ImagePromptEnhance().run(refs, h3i.ENHANCE_MODES[0], 1, enhancer_clip=object())
+        pack, prompt, _ = h3i.SEH3ImagePromptEnhance().run(refs, h3i.ENHANCE_MODES[0], 1, enhancer_clip=object())
         call = self.calls[0]
         self.assertIn('"Turn <Picture 1> into winter"', call["prompt"])
         self.assertEqual(list(call["images"]), ["image1", "image2"])
@@ -156,7 +156,7 @@ class NodeTests(FakeEnhancer):
 
     def test_unparsable_answer_keeps_the_prompt(self):
         with patch("comfy_extras.nodes_textgen.TextGenerateV2.execute", return_value=io.NodeOutput("", "cut off")) as generate:
-            pack, prompt = h3i.SEH3ImagePromptEnhance().run({"prompt": "a fox"}, h3i.ENHANCE_MODES[0], 0, enhancer_clip=object())
+            pack, prompt, _ = h3i.SEH3ImagePromptEnhance().run({"prompt": "a fox"}, h3i.ENHANCE_MODES[0], 0, enhancer_clip=object())
         self.assertEqual((prompt, pack["h3_image_aspect"]), ("a fox", None))
         self.assertEqual([c.kwargs["thinking"] for c in generate.call_args_list], [True, False])
 
@@ -164,7 +164,7 @@ class NodeTests(FakeEnhancer):
         answers = [io.NodeOutput("", "ran out of tokens"), io.NodeOutput('{"expanded_caption": "Fast caption.", "target_aspect_ratio": "3:2"}', "")]
         refs = {"prompt": "Make @image1 snowy", "image_tensors": [image(64, 64)]}
         with patch("comfy_extras.nodes_textgen.TextGenerateV2.execute", side_effect=answers) as generate:
-            pack, prompt = h3i.SEH3ImagePromptEnhance().run(refs, h3i.ENHANCE_MODES[0], 0, enhancer_clip=object())
+            pack, prompt, _ = h3i.SEH3ImagePromptEnhance().run(refs, h3i.ENHANCE_MODES[0], 0, enhancer_clip=object())
         self.assertEqual((prompt, pack["h3_image_aspect"]), ("Fast caption.", "3:2"))
         self.assertEqual([c.kwargs["thinking"] for c in generate.call_args_list], [True, False])
 

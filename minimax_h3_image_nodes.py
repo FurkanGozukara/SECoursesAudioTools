@@ -11,6 +11,7 @@ import json
 import math
 import random
 import re
+import zlib
 from pathlib import Path
 
 import torch
@@ -76,6 +77,18 @@ def task_images(references):
     source = references.get("h3_source")
     images = gallery_images(references)
     return ([source["picture"]] if source and source["task"] != IMG2IMG else []) + images, source
+
+
+def noise_seed(seed, references):
+    """The sampler's seed. A picture edited with the seed that made it starts from its own noise and comes out burnt (harsh,
+    posterized), and a fixed seed does exactly that when a result is edited next. With pictures the seed therefore moves by a
+    number taken from them: the same seed and pictures still repeat. Without pictures it stays the shared seed."""
+    images, source = task_images(references)
+    pictures = images + ([source["canvas"]] if source else [])
+    if not pictures:
+        return seed
+    small = b"".join((picture[:1, ::16, ::16] * 255).byte().cpu().numpy().tobytes() for picture in pictures)
+    return (seed + 1 + zlib.crc32(small)) % 2 ** 63
 
 
 def reduced_ratio(width, height):
@@ -228,13 +241,14 @@ class SEH3ImagePromptEnhance:
             },
         }
 
-    RETURN_TYPES = ("SECOURSES_REF_PACK", "STRING")
-    RETURN_NAMES = ("references", "prompt")
+    RETURN_TYPES = ("SECOURSES_REF_PACK", "STRING", "INT")
+    RETURN_NAMES = ("references", "prompt", "noise_seed")
     FUNCTION = "run"
     CATEGORY = "SECourses/MiniMax H3 Image"
     DESCRIPTION = ("Prepares the gallery prompt for MiniMax H3 Image: seeded {a|b} choices, @image1 -> <Picture 1>, and with the "
                    "enhancer On the official MiniMax prompt enhancer on a local Qwen3.5 9B (text to image, or editing with up to "
-                   "16 gallery images). The prompt output is the exact text the model receives.")
+                   "16 gallery images). The prompt output is the exact text the model receives. Link noise_seed to the sampler: "
+                   "with images it differs from the shared seed, so a result can be edited with the seed that made it.")
 
     def check_lazy_status(self, references, enhance, seed, enhancer_clip=None, text_to_image_only=False):
         return ["enhancer_clip"] if enhance != ENHANCE_MODES[2] and enhancer_clip is None else []
@@ -260,7 +274,7 @@ class SEH3ImagePromptEnhance:
         else:
             prompt, ratio = enhance_prompt(enhance, enhancer_clip, prompt, images, seed, "SEH3ImagePromptEnhance")
         print(f"[SEH3ImagePromptEnhance] {len(images)} image(s), aspect {ratio or 'from size'}; prompt: {prompt[:400]!r}", flush=True)
-        return (dict(references, prompt=prompt, h3_image_aspect=ratio), prompt)
+        return (dict(references, prompt=prompt, h3_image_aspect=ratio), prompt, noise_seed(seed, references))
 
 
 
